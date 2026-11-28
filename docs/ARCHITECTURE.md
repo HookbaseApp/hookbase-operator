@@ -32,11 +32,12 @@ This is error-prone, not reproducible, and breaks GitOps workflows. The operator
 | Kubernetes Cluster                                             |
 |                                                                |
 |  +------------------+     watches     +-------------------+    |
-|  | hookbase-operator| <-------------- | CRDs (10 types)   |    |
+|  | hookbase-operator| <-------------- | CRDs (11 types)   |    |
 |  | (controller-     |                 | - WebhookSource   |    |
-|  |  runtime)        |                 | - WebhookDest     |    |
+|  |  runtime)        |                 | - WebhookSrcConn  |    |
+|  |                  |                 | - WebhookDest     |    |
 |  |                  |   reconciles    | - WebhookRoute    |    |
-|  | 11 controllers   | --------------> | - WebhookTunnel   |    |
+|  | 12 controllers   | --------------> | - WebhookTunnel   |    |
 |  | Prometheus metrics|                | - WebhookTransform|    |
 |  | Health probes    |                 | - WebhookFilter   |    |
 |  +--------+---------+                 | - WebhookSchema   |    |
@@ -58,7 +59,7 @@ This is error-prone, not reproducible, and breaks GitOps workflows. The operator
 
 ### 1. Operator Binary (`cmd/operator/`)
 
-The main controller manager. Built on `controller-runtime` v0.19. Runs as a single Deployment in the cluster (typically in `hookbase-system` namespace). Manages 11 controllers — one per CRD type plus one for Kubernetes Ingress resources.
+The main controller manager. Built on `controller-runtime` v0.19. Runs as a single Deployment in the cluster (typically in `hookbase-system` namespace). Manages 12 controllers — one per CRD type plus one for Kubernetes Ingress resources.
 
 **Key design decisions:**
 - **One controller per CRD type** — isolation, independent error handling, separate requeue timers
@@ -81,7 +82,7 @@ A lightweight Go binary (~5MB) that acts as a WebSocket tunnel client. Runs as a
 ### 3. Helm Chart (`chart/`)
 
 Production-ready Helm chart with:
-- All 10 CRDs in `templates/crds/`
+- All 11 CRDs in `templates/crds/`
 - RBAC (ClusterRole with fine-grained permissions)
 - Bootstrap API key Secret
 - Optional ServiceMonitor for Prometheus
@@ -104,6 +105,7 @@ Optional validating and defaulting webhooks:
 | CRD | API Group | Purpose |
 |-----|-----------|---------|
 | `WebhookSource` | `hookbase.io/v1alpha1` | Defines a webhook ingestion endpoint (e.g., "GitHub Webhooks") |
+| `WebhookSourceConnection` | `hookbase.io/v1alpha1` | Connects a source to Stripe, GitHub or Paddle with a provider API key |
 | `WebhookDestination` | `hookbase.io/v1alpha1` | Defines where webhooks are delivered (HTTP URL + auth, queue, storage, or bridge) |
 | `WebhookRoute` | `hookbase.io/v1alpha1` | Connects a source to a destination with optional filter/transform |
 | `WebhookTunnel` | `hookbase.io/v1alpha1` | Creates a public URL that tunnels to a local K8s service |
@@ -159,6 +161,8 @@ Every controller follows the same pattern:
 
 **Special behaviors:**
 - **WebhookRoute**: Resolves `sourceRef` and `destinationRef` to their API IDs by reading sibling CRDs. If any ref isn't Ready, requeues instead of failing.
+- **WebhookSource, connected**: The source is read before it is updated. While it is connected to its provider, Hookbase answers 409 `SOURCE_CONNECTED` to a change to its signing secret, provider or duplicate detection, so those settings are left out of the update (`omitConnectedSettings`) and listed on the `Connected` condition; the rest of the spec is still applied. The same read fills status, which therefore trails an update by one reconcile.
+- **WebhookSourceConnection**: Resolves `sourceRef` like a route and uses the source's API key. It always reads the connection first: an existing one with the same provider is adopted, otherwise it connects with one PUT. A PUT whose outcome is unknown (5xx such as 503 `CONNECT_OUTCOME_UNKNOWN`, a timeout, a dropped connection) is never resent blind; the connection is read back instead. The provider key is read from its Secret at reconcile time, sent again only when the Secret's resourceVersion changes (and the connection's hint doesn't already match it), and kept out of logs, events, conditions and status: messages from the API pass through a redactor first. SDK calls run with no SDK retries, so a 429 requeues after its `Retry-After` instead of sleeping in a worker. The finalizer disconnects; the resource is owned (non-controller reference) by its WebhookSource.
 - **WebhookSource / WebhookDestination**: Store the signing secret Hookbase generates in an operator-owned Secret `<metadata.name>-signing-secret` (key `signingSecret`) with an owner reference, so it is deleted with the resource. If it is missing (an older operator, or deleted by hand), it is copied in once through the API's reveal-secret endpoint. A Secret of that name the resource does not control is never written.
 - **Clearing**: The SDK omits empty lists, so a list removed from the manifest (a route's `failoverDestinationRefs`; a source's `ipAllowlist`, `ipDenylist`, `allowedMethods`) is sent as an explicit null on update to clear it in Hookbase.
 - **WebhookTunnel**: Creates a K8s Secret with the auth token (only available at creation time). Injects a sidecar container into the target Deployment.
@@ -274,6 +278,7 @@ operator/                          # 7,400 lines of Go
 │   └── agent/main.go              # Tunnel agent binary
 ├── api/v1alpha1/                  # CRD type definitions
 │   ├── webhooksource_types.go     # Source spec/status/markers
+│   ├── webhooksourceconnection_types.go  # Provider connection (CEL immutability rules)
 │   ├── webhookdestination_types.go
 │   ├── webhookroute_types.go      # Cross-resource refs
 │   ├── webhooktunnel_types.go     # Sidecar injection config
@@ -283,8 +288,9 @@ operator/                          # 7,400 lines of Go
 │   ├── groupversion_info.go       # API group registration
 │   └── zz_generated.deepcopy.go   # Generated DeepCopy methods
 ├── internal/
-│   ├── controller/                # 11 reconcilers
+│   ├── controller/                # 12 reconcilers
 │   │   ├── webhooksource_controller.go
+│   │   ├── webhooksourceconnection_controller.go  # Connect/adopt, key rotation, disconnect
 │   │   ├── webhookroute_controller.go   # Cross-ref resolution
 │   │   ├── webhooktunnel_controller.go  # Sidecar injection
 │   │   ├── ingress_controller.go        # Ingress-to-CRD translation
@@ -300,7 +306,7 @@ operator/                          # 7,400 lines of Go
 │   ├── Chart.yaml
 │   ├── values.yaml
 │   └── templates/
-│       ├── crds/                  # 10 CRD definitions
+│       ├── crds/                  # 11 CRD definitions
 │       ├── deployment.yaml
 │       ├── clusterrole.yaml
 │       └── servicemonitor.yaml
@@ -320,7 +326,7 @@ operator/                          # 7,400 lines of Go
 
 ```bash
 # The chart is not published to a Helm repo; install it from a release tag
-git clone --branch v0.5.0 https://github.com/HookbaseApp/hookbase-operator.git
+git clone --branch v0.6.0 https://github.com/HookbaseApp/hookbase-operator.git
 cd hookbase-operator
 
 # Install with bootstrap API key

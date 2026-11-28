@@ -1,0 +1,48 @@
+# Connects a Stripe source: Hookbase registers the webhook endpoint in Stripe with the restricted
+# key below, takes its signing secret, and recovers events Stripe failed to deliver (Pro and
+# Business plans). The source's provider must be stripe.
+#
+# Create the key in the Stripe Dashboard (Developers > API keys > Create restricted key) with
+# Webhook Endpoints: Write and Events: Read, then store it:
+#
+#   kubectl create secret generic stripe-connection-key --from-literal=credential=rk_live_...
+#
+# The key is sent to Hookbase on connect, and again whenever the Secret changes. The operator
+# never logs it or writes it anywhere; status shows only a hint (prefix and last 4 characters).
+apiVersion: v1
+kind: Secret
+metadata:
+  name: stripe-connection-key
+type: Opaque
+stringData:
+  credential: rk_test_REPLACE-with-a-restricted-key
+---
+apiVersion: hookbase.io/v1alpha1
+kind: WebhookSource
+metadata:
+  name: stripe-payments
+spec:
+  name: Stripe Payments
+  provider: stripe
+  # No signingSecretRef: once connected, Hookbase holds the secret of the endpoint it
+  # registered. While connected, the signing secret, provider and duplicate detection are fixed
+  # (rejectInvalidSignatures: true, dedupStrategy auto, a 168-hour window); the operator leaves
+  # them out of updates and lists any spec values it can't apply on the Connected condition.
+---
+apiVersion: hookbase.io/v1alpha1
+kind: WebhookSourceConnection
+metadata:
+  name: stripe-payments
+spec:
+  sourceRef: stripe-payments   # immutable
+  provider: stripe             # immutable; must match the source's provider
+  credentialSecretRef:
+    name: stripe-connection-key
+    key: credential            # the default
+  # Omit events for every event. Immutable: delete and recreate the connection to change them.
+  events:
+    - checkout.session.completed
+    - invoice.paid
+    - customer.subscription.updated
+  # Recovery of missed events. Unset leaves the connection's setting (on for a new connection).
+  reconcileEnabled: true

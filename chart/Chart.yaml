@@ -2,8 +2,10 @@ apiVersion: v2
 name: hookbase-operator
 description: Kubernetes operator for managing Hookbase webhook resources
 type: application
-version: 0.4.0
-appVersion: "0.5.0"
+version: 0.5.0
+appVersion: "0.6.0"
+# CRDs validate with CEL rules (x-kubernetes-validations), on by default from 1.25.
+kubeVersion: ">=1.25.0-0"
 home: https://hookbase.app
 sources:
   - https://github.com/HookbaseApp/hookbase-operator

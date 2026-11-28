@@ -9,6 +9,7 @@ rules:
   - apiGroups: ["hookbase.io"]
     resources:
       - webhooksources
+      - webhooksourceconnections
       - webhookdestinations
       - webhookroutes
       - webhooktunnels
@@ -22,6 +23,7 @@ rules:
   - apiGroups: ["hookbase.io"]
     resources:
       - webhooksources/status
+      - webhooksourceconnections/status
       - webhookdestinations/status
       - webhookroutes/status
       - webhooktunnels/status
@@ -35,6 +37,7 @@ rules:
   - apiGroups: ["hookbase.io"]
     resources:
       - webhooksources/finalizers
+      - webhooksourceconnections/finalizers
       - webhookdestinations/finalizers
       - webhookroutes/finalizers
       - webhooktunnels/finalizers

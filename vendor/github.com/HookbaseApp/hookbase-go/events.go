@@ -113,6 +113,9 @@ type EventDetail struct {
 	// Transient is true when the source does not store payloads; Payload is then nil.
 	Transient  bool                `json:"transient"`
 	Deliveries []EventDeliveryInfo `json:"deliveries"`
+	// Recovery is set when the provider had failed to deliver the event and connected-source
+	// recovery got it here (see Sources.Connect); nil otherwise.
+	Recovery *EventRecovery `json:"recovery"`
 }
 
 // UnmarshalJSON decodes the boolean signatureValid the API sends.
@@ -143,6 +146,8 @@ type EventDebugInfo struct {
 		SignatureValid *int              `json:"signatureValid"`
 		ReceivedAt     string            `json:"receivedAt"`
 		IPAddress      *string           `json:"ipAddress"`
+		// Recovery is set when connected-source recovery got the event here; nil otherwise.
+		Recovery *EventRecovery `json:"recovery"`
 	} `json:"event"`
 	// CurlCommand re-sends the event to its ingest URL. Empty for a transient event.
 	CurlCommand string `json:"curlCommand"`
@@ -215,12 +220,13 @@ type EventDebugRouteCircuit struct {
 func (d *EventDebugInfo) UnmarshalJSON(data []byte) error {
 	var wire struct {
 		Event struct {
-			ID             string    `json:"id"`
-			SourceID       string    `json:"sourceId"`
-			EventType      *string   `json:"eventType"`
-			SignatureValid boolAsInt `json:"signatureValid"`
-			ReceivedAt     string    `json:"receivedAt"`
-			IPAddress      *string   `json:"ipAddress"`
+			ID             string         `json:"id"`
+			SourceID       string         `json:"sourceId"`
+			EventType      *string        `json:"eventType"`
+			SignatureValid boolAsInt      `json:"signatureValid"`
+			ReceivedAt     string         `json:"receivedAt"`
+			IPAddress      *string        `json:"ipAddress"`
+			Recovery       *EventRecovery `json:"recovery"`
 		} `json:"event"`
 		Request struct {
 			Headers map[string]string `json:"headers"`
@@ -242,6 +248,7 @@ func (d *EventDebugInfo) UnmarshalJSON(data []byte) error {
 	d.Event.SignatureValid = wire.Event.SignatureValid.v
 	d.Event.ReceivedAt = wire.Event.ReceivedAt
 	d.Event.IPAddress = wire.Event.IPAddress
+	d.Event.Recovery = wire.Event.Recovery
 	d.CurlCommand = ""
 	if wire.Debug.CurlCommand != nil {
 		d.CurlCommand = *wire.Debug.CurlCommand

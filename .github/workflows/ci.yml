@@ -56,6 +56,73 @@ jobs:
       - name: Helm lint
         run: helm lint ./chart
 
+  crds:
+    name: CRD validation
+    runs-on: ubuntu-latest
+    # A real API server compiles every CEL rule when the CRDs are created; nothing else checks them.
+    # No operator and no API key: only the CRDs and the samples.
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: crd-check
+
+      - name: Install the chart's CRDs
+        run: |
+          for f in chart/templates/crds/*.yaml; do
+            helm template t ./chart --show-only "templates/crds/$(basename "$f")"
+          done | kubectl apply -f -
+          kubectl wait --for condition=established --timeout=60s crd --all
+
+      - name: Samples are accepted
+        run: |
+          kubectl apply -f config/samples/webhooksourceconnection_stripe.yaml
+          kubectl apply --dry-run=server -f config/samples/webhooksourceconnection_github.yaml
+
+      - name: WebhookSourceConnection rules
+        run: |
+          set -u
+          rejects() { # <message> <command...>: the command must fail with that validation message
+            local want="$1"; shift
+            if out=$("$@" 2>&1); then echo "accepted, expected: $want"; exit 1; fi
+            echo "$out" | grep -qF "$want" || { echo "wrong error, expected: $want"; echo "$out"; exit 1; }
+            echo "rejected: $want"
+          }
+          c=webhooksourceconnection/stripe-payments
+          rejects "spec.provider cannot change after creation" \
+            kubectl patch $c --type=merge -p '{"spec":{"provider":"paddle"}}'
+          rejects "spec.sourceRef cannot change after creation" \
+            kubectl patch $c --type=merge -p '{"spec":{"sourceRef":"other"}}'
+          rejects "spec.events cannot be added, changed or removed after creation" \
+            kubectl patch $c --type=merge -p '{"spec":{"events":["invoice.paid"]}}'
+          rejects "spec.events cannot be added, changed or removed after creation" \
+            kubectl patch $c --type=json -p '[{"op":"remove","path":"/spec/events"}]'
+          rejects "spec.github is required for provider github, and only allowed for it" \
+            kubectl patch $c --type=merge -p '{"spec":{"github":{"org":"o"}}}'
+          # Fields that may change still can.
+          kubectl patch $c --type=merge -p '{"spec":{"reconcileEnabled":false}}'
+          kubectl label $c ci-check=1
+
+          new() { # <spec JSON>: a dry-run create of a connection with that spec
+            echo "{\"apiVersion\":\"hookbase.io/v1alpha1\",\"kind\":\"WebhookSourceConnection\",\"metadata\":{\"name\":\"x\"},\"spec\":$1}" \
+              | kubectl create --dry-run=server -f -
+          }
+          key='"credentialSecretRef":{"name":"k"}'
+          rejects "spec.github is required for provider github, and only allowed for it" \
+            new "{\"sourceRef\":\"s\",\"provider\":\"github\",$key}"
+          rejects "spec.github is required for provider github, and only allowed for it" \
+            new "{\"sourceRef\":\"s\",\"provider\":\"stripe\",$key,\"github\":{\"org\":\"o\"}}"
+          rejects "github takes owner and repo, or org" \
+            new "{\"sourceRef\":\"s\",\"provider\":\"github\",$key,\"github\":{\"org\":\"o\",\"repo\":\"r\"}}"
+          rejects "github takes owner and repo, or org" \
+            new "{\"sourceRef\":\"s\",\"provider\":\"github\",$key,\"github\":{\"owner\":\"o\"}}"
+          rejects 'means every event; give it alone' \
+            new "{\"sourceRef\":\"s\",\"provider\":\"stripe\",$key,\"events\":[\"*\",\"invoice.paid\"]}"
+          new "{\"sourceRef\":\"s\",\"provider\":\"github\",$key,\"github\":{\"org\":\"o\"}}"
+          new "{\"sourceRef\":\"s\",\"provider\":\"paddle\",$key,\"events\":[\"*\"]}"
+
   build:
     name: Build & Push
     runs-on: ubuntu-latest

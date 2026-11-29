@@ -145,6 +145,18 @@ spec:
                   type: string
                 verifyTokenRefVersion:
                   type: string
+                connection:
+                  type: object
+                  description: "The source's connection to its provider (see WebhookSourceConnection); unset when the source isn't connected."
+                  properties:
+                    provider:
+                      type: string
+                    status:
+                      type: string
+                    environment:
+                      type: string
+                    reconcileEnabled:
+                      type: boolean
                 observedGeneration:
                   type: integer
                   format: int64

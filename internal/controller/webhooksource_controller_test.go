@@ -54,6 +54,16 @@ func (a *sourceAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{"source": a.source})
 	case r.Method == "PATCH":
+		if a.source["connection"] != nil {
+			if locked := connectedSettingChanges(body, a.source); len(locked) > 0 {
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"error": "This source is connected to its provider; disconnect it to change " + strings.Join(locked, ", "),
+					"code":  "SOURCE_CONNECTED",
+				})
+				return
+			}
+		}
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": true})
 	case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/reveal-secret"):
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{"signingSecret": a.reveal})
@@ -72,6 +82,51 @@ func (a *sourceAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{"error": "not found"})
 	}
+}
+
+// connectedSettingChanges mirrors the API's check on PATCH /api/sources/:id for a connected
+// source: the settings in body it answers 409 SOURCE_CONNECTED to.
+func connectedSettingChanges(body, source map[string]interface{}) []string {
+	var locked []string
+	if _, ok := body["signingSecret"]; ok {
+		locked = append(locked, "signingSecret")
+	}
+	if v, ok := body["provider"]; ok && v != source["provider"] {
+		locked = append(locked, "provider")
+	}
+	if v, ok := body["rejectInvalidSignatures"]; ok && v == false {
+		locked = append(locked, "rejectInvalidSignatures")
+	}
+	if v, ok := body["dedupEnabled"]; ok && v == false {
+		locked = append(locked, "dedupEnabled")
+	}
+	if v, ok := body["dedupStrategy"]; ok && v != nil && v != "auto" {
+		locked = append(locked, "dedupStrategy")
+	}
+	if v, ok := body["dedupWindowHours"]; ok {
+		hours := 24.0
+		if n, isNum := v.(float64); isNum && n != 0 {
+			hours = n
+		}
+		if hours < 168 {
+			locked = append(locked, "dedupWindowHours")
+		}
+	}
+	if v, ok := body["dedupCustomHeader"]; ok && v != nil && v != "" {
+		locked = append(locked, "dedupCustomHeader")
+	}
+	return locked
+}
+
+// setSource changes what the API answers for the source.
+func (a *sourceAPI) setSource(key string, value interface{}) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if value == nil {
+		delete(a.source, key)
+		return
+	}
+	a.source[key] = value
 }
 
 func (a *sourceAPI) find(method, suffix string) []recorded {

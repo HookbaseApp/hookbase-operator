@@ -13,13 +13,19 @@ import (
 	"github.com/hookbase/hookbase-operator/internal/metrics"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 // WebhookSourceReconciler reconciles WebhookSource objects.
@@ -147,17 +153,45 @@ func (r *WebhookSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 		log.Info("created source in Hookbase API", "sourceId", created.ID)
 	} else {
-		// UPDATE
+		// UPDATE. Read the source first: a source connected to its provider answers 409
+		// SOURCE_CONNECTED to an update that touches its signing secret, provider or duplicate
+		// detection, so what the update may carry depends on it. The same read fills status
+		// (PATCH answers only {success: true}), so status shows the source as it was before this
+		// update; the next reconcile picks up what the update changed.
+		got, err := sdkClient.Sources.Get(ctx, source.Status.SourceID)
+		if err != nil {
+			var notFound *hookbasesdk.NotFoundError
+			if errors.As(err, &notFound) {
+				// Resource was deleted externally, recreate
+				source.Status.SourceID = ""
+				_ = r.Status().Update(ctx, &source)
+				return ctrl.Result{Requeue: true}, nil
+			}
+			log.Error(err, "failed to read source from Hookbase API before updating it", "sourceId", source.Status.SourceID)
+			hookbasev1alpha1.SetCondition(&source.Status.Conditions, hookbasev1alpha1.ConditionReady,
+				metav1.ConditionFalse, "UpdateFailed", err.Error(), source.Generation)
+			_ = r.Status().Update(ctx, &source)
+			metrics.ReconcileTotal.WithLabelValues("WebhookSource", "error").Inc()
+			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+		}
+		apiSource = got
+		connected := got.Connection != nil
+
 		updateParams := buildUpdateSourceParams(&source)
 
 		// Referenced secrets are re-sent only when the Secret changed since the last sync, or when
-		// the provider changed (the API needs the new provider's secret in the same update).
-		providerChanged := source.Status.Provider != source.Spec.Provider
-		if source.Spec.SigningSecretRef != nil && (providerChanged || signingSecretVersion != source.Status.SigningSecretRefVersion) {
+		// the provider changed (the API needs the new provider's secret in the same update). A
+		// connected source's provider can't change, and its signing secret is never sent.
+		providerChanged := !connected && string(got.Provider) != source.Spec.Provider
+		if source.Spec.SigningSecretRef != nil && !connected && (providerChanged || signingSecretVersion != source.Status.SigningSecretRefVersion) {
 			updateParams.SigningSecret = &signingSecret
 		}
 		if source.Spec.VerifyTokenRef != nil && (providerChanged || verifyTokenVersion != source.Status.VerifyTokenRefVersion) {
 			updateParams.VerifyToken = &verifyToken
+		}
+		var ignored []string
+		if connected {
+			ignored = omitConnectedSettings(updateParams, &source.Spec, got)
 		}
 
 		if err := sdkClient.Sources.Update(ctx, source.Status.SourceID, updateParams); err != nil {
@@ -175,17 +209,17 @@ func (r *WebhookSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			metrics.ReconcileTotal.WithLabelValues("WebhookSource", "error").Inc()
 			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 		}
-		source.Status.SigningSecretRefVersion = signingSecretVersion
-		source.Status.VerifyTokenRefVersion = verifyTokenVersion
-		log.V(1).Info("updated source in Hookbase API", "sourceId", source.Status.SourceID)
-
-		// PATCH answers {success: true}; read the source back for the status fields.
-		got, err := sdkClient.Sources.Get(ctx, source.Status.SourceID)
-		if err != nil {
-			log.Error(err, "failed to read source back after update", "sourceId", source.Status.SourceID)
+		if connected {
+			// The referenced signing secret wasn't sent. Forget the version last sent, so that
+			// after a disconnect (which leaves the provider's secret on the source) the next
+			// update sends the referenced secret again.
+			source.Status.SigningSecretRefVersion = ""
 		} else {
-			apiSource = got
+			source.Status.SigningSecretRefVersion = signingSecretVersion
 		}
+		source.Status.VerifyTokenRefVersion = verifyTokenVersion
+		setConnectedCondition(&source, got, ignored)
+		log.V(1).Info("updated source in Hookbase API", "sourceId", source.Status.SourceID)
 	}
 
 	if apiSource != nil {
@@ -363,7 +397,85 @@ func buildUpdateSourceParams(source *hookbasev1alpha1.WebhookSource) *hookbasesd
 	return params
 }
 
-// applySourceStatus copies the API's view of the source into status.
+// connectedDedupWindowHours is the duplicate window a connected source keeps; the API refuses a
+// shorter one while the source is connected.
+const connectedDedupWindowHours = 168
+
+// omitConnectedSettings removes from an update the settings a connected source holds fixed, which
+// the API would refuse with 409 SOURCE_CONNECTED: the signing secret, a provider other than the
+// source's, rejectInvalidSignatures, the duplicate window, a duplicate strategy other than auto,
+// and dedupEnabled=false and a duplicate header (the spec has neither; cleared for safety). The
+// rest of the update still goes out. It returns the spec fields whose values are not applied, for
+// the Connected condition; a dropped value the connection already enforces
+// (rejectInvalidSignatures: true, a 168-hour window) is not listed.
+func omitConnectedSettings(params *hookbasesdk.UpdateSourceParams, spec *hookbasev1alpha1.WebhookSourceSpec, src *hookbasesdk.Source) []string {
+	var ignored []string
+
+	params.SigningSecret = nil
+	if spec.SigningSecretRef != nil {
+		ignored = append(ignored, "signingSecretRef")
+	}
+	if params.Provider != nil && *params.Provider != src.Provider {
+		ignored = append(ignored, fmt.Sprintf("provider=%s", *params.Provider))
+		params.Provider = nil
+	}
+	if params.RejectInvalidSignatures != nil && !*params.RejectInvalidSignatures {
+		if spec.RejectInvalidSignatures != nil {
+			ignored = append(ignored, "rejectInvalidSignatures=false")
+		} else {
+			ignored = append(ignored, "verifySignature=false")
+		}
+	}
+	params.RejectInvalidSignatures = nil
+	if params.DedupWindowHours != nil && *params.DedupWindowHours < connectedDedupWindowHours {
+		ignored = append(ignored, fmt.Sprintf("dedupWindowHours=%d", *params.DedupWindowHours))
+	}
+	params.DedupWindowHours = nil
+	if params.DedupStrategy != nil && *params.DedupStrategy != hookbasesdk.DedupStrategy("auto") {
+		ignored = append(ignored, fmt.Sprintf("dedupStrategy=%s", *params.DedupStrategy))
+		params.DedupStrategy = nil
+	}
+	if params.DedupEnabled != nil && !*params.DedupEnabled {
+		params.DedupEnabled = nil
+	}
+	params.DedupCustomHeader = nil
+	// A null is a change too: clearing the secret or the provider, or resetting the window to the
+	// API's default of 24 hours, is refused the same way.
+	kept := params.Clear[:0:0]
+	for _, field := range params.Clear {
+		switch field {
+		case hookbasesdk.SourceSigningSecret, hookbasesdk.SourceProviderField, hookbasesdk.SourceDedupWindowHours:
+		default:
+			kept = append(kept, field)
+		}
+	}
+	params.Clear = kept
+	return ignored
+}
+
+// setConnectedCondition reports on the Connected condition whether the source is connected to its
+// provider and which spec fields that leaves unapplied. A source that has never been connected
+// gets no condition.
+func setConnectedCondition(source *hookbasev1alpha1.WebhookSource, src *hookbasesdk.Source, ignored []string) {
+	conditions := &source.Status.Conditions
+	if src.Connection == nil {
+		if meta.FindStatusCondition(*conditions, string(hookbasev1alpha1.ConditionConnected)) != nil {
+			hookbasev1alpha1.SetCondition(conditions, hookbasev1alpha1.ConditionConnected, metav1.ConditionFalse,
+				"NotConnected", "The source is not connected to its provider; every spec field is applied", source.Generation)
+		}
+		return
+	}
+	c := src.Connection
+	msg := fmt.Sprintf("Connected to %s (%s, %s). While the source is connected, Hookbase holds its signing secret, provider and duplicate detection", c.Provider, c.Environment, c.Status)
+	if len(ignored) > 0 {
+		msg += fmt.Sprintf(", so these spec fields are not applied: %s. Disconnect the source to apply them", strings.Join(ignored, ", "))
+	}
+	hookbasev1alpha1.SetCondition(conditions, hookbasev1alpha1.ConditionConnected, metav1.ConditionTrue,
+		"Connected", msg+".", source.Generation)
+}
+
+// applySourceStatus copies the API's view of the source into status. It reads only the source the
+// API returned, never the update that was sent, which leaves out settings while it is connected.
 func applySourceStatus(status *hookbasev1alpha1.WebhookSourceStatus, src *hookbasesdk.Source) {
 	if src.IngestURL != nil {
 		status.IngestURL = *src.IngestURL
@@ -372,6 +484,15 @@ func applySourceStatus(status *hookbasev1alpha1.WebhookSourceStatus, src *hookba
 	status.HasSigningSecret = src.HasSigningSecret.Bool()
 	status.VerifiesWithoutSecret = src.VerifiesWithoutSecret.Bool()
 	status.AwaitingSigningSecret = src.AwaitingSigningSecret.Bool()
+	status.Connection = nil
+	if c := src.Connection; c != nil {
+		status.Connection = &hookbasev1alpha1.SourceConnectionSummary{
+			Provider:         string(c.Provider),
+			Status:           string(c.Status),
+			Environment:      c.Environment,
+			ReconcileEnabled: c.ReconcileEnabled,
+		}
+	}
 }
 
 // readSecretRef reads a user-referenced Secret key. It returns the value and the Secret's
@@ -410,7 +531,9 @@ func (r *WebhookSourceReconciler) failRef(ctx context.Context, source *hookbasev
 // and failures are logged rather than failing the reconcile.
 func (r *WebhookSourceReconciler) backfillOwnedSecret(ctx context.Context, sdkClient *hookbasesdk.Client, source *hookbasev1alpha1.WebhookSource, src *hookbasesdk.Source) {
 	log := log.FromContext(ctx)
-	wantSecret := source.Spec.SigningSecretRef == nil && src.HasSigningSecret.Bool()
+	// A connected source's signing secret is the one its provider issued for the webhook Hookbase
+	// registered; it isn't copied into the Secret, where it would go stale.
+	wantSecret := source.Spec.SigningSecretRef == nil && src.HasSigningSecret.Bool() && src.Connection == nil
 	wantToken := source.Spec.VerifyTokenRef == nil && string(src.Provider) == providerWhatsApp
 	if !wantSecret && !wantToken {
 		return
@@ -452,10 +575,36 @@ func (r *WebhookSourceReconciler) storeOwnedSecretKey(ctx context.Context, sourc
 	return r.ownedSecret(source).store(ctx, key, value)
 }
 
-// SetupWithManager sets up the controller with the Manager.
+// SetupWithManager sets up the controller with the Manager. A WebhookSourceConnection that
+// connects or disconnects the source reconciles it, so the Connected condition follows promptly.
 func (r *WebhookSourceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&hookbasev1alpha1.WebhookSource{}).
 		Owns(&corev1.Secret{}).
+		Watches(&hookbasev1alpha1.WebhookSourceConnection{},
+			handler.EnqueueRequestsFromMapFunc(sourceForConnection),
+			builder.WithPredicates(connectionStateChanged)).
 		Complete(r)
+}
+
+// sourceForConnection maps a WebhookSourceConnection to the WebhookSource it connects.
+func sourceForConnection(_ context.Context, obj client.Object) []reconcile.Request {
+	conn, ok := obj.(*hookbasev1alpha1.WebhookSourceConnection)
+	if !ok || conn.Spec.SourceRef == "" {
+		return nil
+	}
+	return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: conn.Namespace, Name: conn.Spec.SourceRef}}}
+}
+
+// connectionStateChanged passes a connection's status changing (connected, pending, failed) and
+// its removal, not every status write.
+var connectionStateChanged = predicate.Funcs{
+	CreateFunc:  func(event.CreateEvent) bool { return false },
+	GenericFunc: func(event.GenericEvent) bool { return false },
+	DeleteFunc:  func(event.DeleteEvent) bool { return true },
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		oldConn, okOld := e.ObjectOld.(*hookbasev1alpha1.WebhookSourceConnection)
+		newConn, okNew := e.ObjectNew.(*hookbasev1alpha1.WebhookSourceConnection)
+		return okOld && okNew && oldConn.Status.Status != newConn.Status.Status
+	},
 }

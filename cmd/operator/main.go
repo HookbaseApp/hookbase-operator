@@ -109,6 +109,17 @@ func main() {
 		os.Exit(1)
 	}
 
+	if err := (&controller.WebhookSourceConnectionReconciler{
+		Client:        mgr.GetClient(),
+		Scheme:        mgr.GetScheme(),
+		ClientManager: clientMgr,
+		Recorder:      mgr.GetEventRecorderFor("hookbase-operator"),
+		RequeueAfter:  reconcileInterval,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "WebhookSourceConnection")
+		os.Exit(1)
+	}
+
 	if err := (&controller.WebhookDestinationReconciler{
 		Client:        mgr.GetClient(),
 		Scheme:        mgr.GetScheme(),

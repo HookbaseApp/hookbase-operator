@@ -29,6 +29,12 @@ const (
 	ConditionSynced ConditionType = "Synced"
 	// ConditionAPIKeyValid indicates the API key is valid.
 	ConditionAPIKeyValid ConditionType = "APIKeyValid"
+	// ConditionConnected reports on a WebhookSource that the source is connected to its provider
+	// (Stripe, GitHub or Paddle). While it is, Hookbase holds the source's signing secret, provider
+	// and duplicate detection, and the condition's message names the spec fields that are not
+	// applied. It is added when a source is first seen connected, and set to False after a
+	// disconnect.
+	ConditionConnected ConditionType = "Connected"
 )
 
 // Finalizer is the finalizer used by all Hookbase CRDs.

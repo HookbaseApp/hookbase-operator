@@ -114,6 +114,20 @@ type WebhookSourceSpec struct {
 	APIKeyRef *SecretKeyRef `json:"apiKeyRef,omitempty"`
 }
 
+// SourceConnectionSummary is what the Hookbase API reports about a source's connection to its
+// provider.
+type SourceConnectionSummary struct {
+	// Provider is stripe, github or paddle.
+	Provider string `json:"provider,omitempty"`
+	// Status is pending, active, error or credential_invalid.
+	Status string `json:"status,omitempty"`
+	// Environment comes from the provider key: live or test (Stripe), live (GitHub), live or
+	// sandbox (Paddle).
+	Environment string `json:"environment,omitempty"`
+	// ReconcileEnabled reports that recovery of missed events is on.
+	ReconcileEnabled bool `json:"reconcileEnabled,omitempty"`
+}
+
 // WebhookSourceStatus defines the observed state of a webhook source.
 type WebhookSourceStatus struct {
 	// SourceID is the Hookbase API resource ID.
@@ -149,6 +163,11 @@ type WebhookSourceStatus struct {
 	// API, used to resend the token only when it changes.
 	// +optional
 	VerifyTokenRefVersion string `json:"verifyTokenRefVersion,omitempty"`
+
+	// Connection summarises the source's connection to its provider (see
+	// WebhookSourceConnection); unset when the source isn't connected.
+	// +optional
+	Connection *SourceConnectionSummary `json:"connection,omitempty"`
 
 	// ObservedGeneration is the last generation reconciled.
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`

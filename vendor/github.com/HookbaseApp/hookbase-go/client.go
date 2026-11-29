@@ -22,7 +22,7 @@ import (
 // sdkVersion is reported in the User-Agent. It must be bumped with the release tag: it sat at
 // 1.5.0 through v1.6.0, v1.7.0 and v1.8.0, so those releases all identified themselves to the
 // API as 1.5.0.
-const sdkVersion = "1.14.0"
+const sdkVersion = "1.15.0"
 
 // jsonString matches one JSON string literal, escapes included.
 const jsonString = `"(?:[^"\\]|\\.)*"`
@@ -34,16 +34,18 @@ const redacted = `"[REDACTED]"`
 // client without WithDebug never pays for them.
 type redactors struct {
 	// credential matches a JSON member that carries a credential: its key is exactly secret,
-	// token, password, key, Authorization, authorization, headerValue, curlCommand or authConfig,
-	// or ends in Secret, Token, Password or Key (signingSecret, clientSecret, secretAccessKey,
-	// verifyToken, authToken, apiKey, privateKey, and header names such as X-Api-Key) or in
-	// _token, _secret or _password (the auth_token Tunnels.Create returns), and its value is a
-	// string. Keys are matched case-sensitively, as the API names them. Only string values are
-	// replaced, so hasSigningSecret (a boolean) and a null secret still show; secretPrefix doesn't
-	// match. A few non-secrets such as publicKey and idempotencyKey are redacted too, which is fine
-	// for a debug log. A _key suffix is not matched, since it would catch non-secrets: the
-	// payload_key (an object key) some event routes return, and the idempotency_key or dedup_key
-	// in providers' payloads. headerValue is a custom_header destination's auth header;
+	// token, password, key, credential, Authorization, authorization, headerValue, curlCommand or
+	// authConfig, or ends in Secret, Token, Password, Key or Credential (signingSecret,
+	// clientSecret, secretAccessKey, verifyToken, authToken, apiKey, privateKey, and header names
+	// such as X-Api-Key) or in _token, _secret or _password (the auth_token Tunnels.Create
+	// returns), and its value is a string. credential is the provider API key Sources.Connect and
+	// Sources.UpdateConnection send. Keys are matched case-sensitively, as the API names them. Only
+	// string values are replaced, so hasSigningSecret (a boolean) and a null secret still show;
+	// secretPrefix and credentialHint don't match. A few non-secrets such as publicKey and
+	// idempotencyKey are redacted too, which is fine for a debug log. A _key suffix is not
+	// matched, since it would catch non-secrets: the payload_key (an object key) some event routes
+	// return, and the idempotency_key or dedup_key in providers' payloads. headerValue is a
+	// custom_header destination's auth header;
 	// curlCommand (Events.Debug) repeats the event's inbound headers. authConfig is matched only
 	// when it is a JSON-encoded string (Destination.AuthConfig accepts one), which hides the
 	// credentials inside it; as an object, its members are matched one by one.
@@ -66,7 +68,7 @@ type redactors struct {
 
 var redaction = sync.OnceValue(func() *redactors {
 	return &redactors{
-		credential:  regexp.MustCompile(`"(secret|token|password|key|Authorization|authorization|headerValue|curlCommand|authConfig|[A-Za-z0-9_-]*(?:Secret|Token|Password|Key|_token|_secret|_password))"(\s*:\s*)` + jsonString),
+		credential:  regexp.MustCompile(`"(secret|token|password|key|credential|Authorization|authorization|headerValue|curlCommand|authConfig|[A-Za-z0-9_-]*(?:Secret|Token|Password|Key|Credential|_token|_secret|_password))"(\s*:\s*)` + jsonString),
 		headersKey:  regexp.MustCompile(`"(?:headers|headersOverride|headers_override|[A-Za-z0-9_]*(?:Headers|_headers))"\s*:\s*`),
 		urlToken:    regexp.MustCompile(`((?:[?&#]|\\u0026)(?:token|[A-Za-z0-9_.-]*(?:[-_]token|Token))=)[^&#"\\\s]+`),
 		urlUserinfo: regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)(?:[^/?#@"\\\s]|\\u00[0-9A-Fa-f]{2})+@`),
@@ -82,8 +84,9 @@ func redactURLs(r *redactors, s string) string {
 
 // redactSecrets returns body for the debug log with credentials replaced, so WithDebug doesn't
 // write signing secrets (Destinations.Create, RevealSecret, RotateSecret, and the source and
-// endpoint secret calls), API keys, tokens, header values or the credentials sent in a request to
-// the log. It runs only when debug logging is on, and takes time linear in the body's length.
+// endpoint secret calls), API keys (a provider key sent to Sources.Connect included), tokens,
+// header values or the credentials sent in a request to the log. It runs only when debug logging
+// is on, and takes time linear in the body's length.
 //
 // Every header value is replaced, whatever the header's name, since any custom header can carry
 // a credential (see redactHeaderMembers). So are a token in any URL's query string or fragment
@@ -266,8 +269,8 @@ func (t *transport) do(ctx context.Context, method, path string, query url.Value
 	}
 
 	// A POST that is not retry-safe is only retried on 429, which the API returns before doing
-	// any work.
-	retryOnServerError := retrySafe(method, path, rc.idempotencyKey)
+	// any work. So is a request marked withoutAmbiguousRetry, whatever its method.
+	retryOnServerError := retrySafe(method, path, rc.idempotencyKey) && !rc.noAmbiguousRetry
 
 	// Build URL
 	u := t.baseURL + path
@@ -500,7 +503,8 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 }
 
 func (t *transport) mapError(status int, body []byte, requestID string, headers http.Header) error {
-	msg, code, details := parseErrorBody(body)
+	eb := parseErrorBody(body)
+	msg, code := eb.msg, eb.code
 	if msg == "" {
 		msg = fmt.Sprintf("API error: %d", status)
 	}
@@ -512,8 +516,9 @@ func (t *transport) mapError(status int, body []byte, requestID string, headers 
 		Message:   msg,
 		Status:    status,
 		Code:      code,
+		Reason:    eb.reason,
 		RequestID: requestID,
-		Details:   details,
+		Details:   eb.details,
 	}
 
 	switch status {
@@ -527,30 +532,48 @@ func (t *transport) mapError(status int, body []byte, requestID string, headers 
 		return &ConflictError{APIError: base}
 	case 400, 422:
 		var fieldErrors map[string][]string
-		if details != nil {
-			fieldErrors = details.FieldErrors
+		if eb.details != nil {
+			fieldErrors = eb.details.FieldErrors
 		}
 		return &ValidationError{
 			APIError:         base,
 			ValidationErrors: fieldErrors,
 		}
 	case 429:
-		return &RateLimitError{APIError: base, RetryAfter: parseRetryAfter(headers.Get("Retry-After"), time.Now())}
+		retryAfter := headers.Get("Retry-After")
+		if strings.TrimSpace(retryAfter) == "" && eb.retryAfter != nil {
+			// The API sends the wait in the body as well; use it when a proxy dropped the header.
+			retryAfter = strconv.Itoa(*eb.retryAfter)
+		}
+		return &RateLimitError{APIError: base, RetryAfter: parseRetryAfter(retryAfter, time.Now())}
 	default:
 		return &base
 	}
 }
 
-// parseErrorBody reads the API's error body, `{"error": "<message>", "code": "...", "details": ...}`.
-// Each field is decoded on its own, so one of an unexpected type does not lose the others: some
-// routes send `details` as a plain string (an invalid transform's compile error, a destination's
-// config error), and decoding the body into one struct then failed as a whole and dropped the
-// message and code too. A nested `"error": {"message", "code"}` object is accepted as well.
-// details is nil when the body is not a JSON object.
-func parseErrorBody(body []byte) (msg, code string, details *ErrorDetails) {
+// errorBody is what parseErrorBody reads from an error response.
+type errorBody struct {
+	msg, code string
+	// reason is the body's reason, a code that refines code (RECONCILE_REFUSED's pending,
+	// running, too_soon ...).
+	reason string
+	// retryAfter is the body's retryAfter in seconds, which the API sends alongside the
+	// Retry-After header on some 429s; nil when absent or not an integer.
+	retryAfter *int
+	details    *ErrorDetails
+}
+
+// parseErrorBody reads the API's error body, `{"error": "<message>", "code": "...", "reason":
+// "...", "retryAfter": N, "details": ...}`. Each field is decoded on its own, so one of an
+// unexpected type does not lose the others: some routes send `details` as a plain string (an
+// invalid transform's compile error, a destination's config error), and decoding the body into
+// one struct then failed as a whole and dropped the message and code too. A nested
+// `"error": {"message", "code"}` object is accepted as well. details is nil when the body is not
+// a JSON object.
+func parseErrorBody(body []byte) errorBody {
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(body, &raw); err != nil {
-		return "", "", nil
+		return errorBody{}
 	}
 	str := func(key string) string {
 		var s string
@@ -560,8 +583,7 @@ func parseErrorBody(body []byte) (msg, code string, details *ErrorDetails) {
 		return ""
 	}
 
-	msg = str("error")
-	code = str("code")
+	msg, code := str("error"), str("code")
 	if v, ok := raw["error"]; ok && msg == "" {
 		var nested struct {
 			Message string `json:"message"`
@@ -578,7 +600,7 @@ func parseErrorBody(body []byte) (msg, code string, details *ErrorDetails) {
 		msg = str("message")
 	}
 
-	details = &ErrorDetails{}
+	details := &ErrorDetails{}
 	if v, ok := raw["details"]; ok && string(v) != "null" {
 		details.Raw = v
 		var d struct {
@@ -590,7 +612,15 @@ func parseErrorBody(body []byte) (msg, code string, details *ErrorDetails) {
 			details.FieldErrors = d.FieldErrors
 		}
 	}
-	return msg, code, details
+
+	var retryAfter *int
+	if v, ok := raw["retryAfter"]; ok {
+		var n int
+		if json.Unmarshal(v, &n) == nil {
+			retryAfter = &n
+		}
+	}
+	return errorBody{msg: msg, code: code, reason: str("reason"), retryAfter: retryAfter, details: details}
 }
 
 // defaultRetryAfter is the wait, in seconds, for a 429 without a usable Retry-After header.

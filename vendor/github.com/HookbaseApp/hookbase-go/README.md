@@ -56,7 +56,7 @@ client := hookbase.New("your_api_key",
 
 | Resource | Description |
 |----------|-------------|
-| `client.Sources` | Webhook sources (GitHub, Stripe, etc.) |
+| `client.Sources` | Webhook sources (GitHub, Stripe, etc.), and connected sources: `Connect` a source to Stripe, GitHub or Paddle with a provider API key, and recover missed events |
 | `client.Destinations` | Delivery destinations |
 | `client.Routes` | Routing rules connecting sources to destinations |
 | `client.Events` | Received webhook events |
@@ -115,6 +115,50 @@ err := client.Sources.Update(ctx, "src_123", &hookbase.UpdateSourceParams{
     Clear: []hookbase.SourceField{hookbase.SourceSigningSecret},
 })
 ```
+
+### Connected Sources
+
+Connect a Stripe, GitHub or Paddle source with a least-privilege provider API key. Hookbase
+registers the webhook at the provider, takes its signing secret, and recovers events the provider
+failed to deliver (Pro and Business plans).
+
+```go
+res, err := client.Sources.Connect(ctx, "stripe-prod", &hookbase.ConnectSourceParams{
+    Provider:   hookbase.SourceProviderStripe,
+    Credential: os.Getenv("STRIPE_RESTRICTED_KEY"), // rk_live_... with Webhook Endpoints: Write, Events: Read
+    Events:     []string{"invoice.paid", "checkout.session.completed"}, // omit for every event
+})
+var apiErr *hookbase.APIError
+switch {
+case errors.As(err, &apiErr) && apiErr.Code == "CONNECT_OUTCOME_UNKNOWN":
+    // The outcome is unknown: check GetConnection in a minute before connecting again.
+    return err
+case err != nil:
+    return err // apiErr.Code says why: INVALID_CREDENTIAL, PROVIDER_PERMISSION_DENIED, ...
+}
+for _, w := range res.Warnings {
+    log.Println(w) // e.g. another webhook already delivers to this source
+}
+
+conn, err := client.Sources.GetConnection(ctx, "stripe-prod") // nil when not connected
+if conn != nil && conn.Status == hookbase.ConnectionStatusCredentialInvalid {
+    _, err = client.Sources.UpdateConnection(ctx, "stripe-prod", &hookbase.UpdateSourceConnectionParams{
+        Credential: hookbase.Ptr(newKey),
+    })
+}
+
+err = client.Sources.RunRecovery(ctx, "stripe-prod") // a 409 *ConflictError's Reason says why not
+items, err := client.Sources.ListRecoveryItems(ctx, "stripe-prod", &hookbase.ListRecoveryItemsParams{
+    Status: hookbase.Ptr(hookbase.RecoveryItemGaveUp),
+})
+result, err := client.Sources.Disconnect(ctx, "stripe-prod")
+```
+
+`Source.Connection` (from `Get` and `List`) is non-nil for a connected source, and
+`EventDetail.Recovery` is set on an event that recovery delivered. The key is never returned: the
+connection shows `CredentialHint` instead. Printing `ConnectSourceParams` or
+`UpdateSourceConnectionParams` (with `fmt`, `log` or `log/slog`) shows the key as `[REDACTED]`, and
+so does the `WithDebug` log.
 
 ### Send a Webhook Event
 
@@ -401,10 +445,28 @@ if err != nil {
   idempotency key (`Messages.Send` always carries one), since the API deduplicates on the key
   only there. Other `POST`s are retried on 429 only, with or without `WithIdempotencyKey`, so a
   retry never creates a duplicate or rotates a secret twice.
+- `Sources.Connect`, and `Sources.UpdateConnection` with a `Credential`, are not retried after a
+  5xx, a network error or a `WithRequestTimeout` deadline, whatever the retry settings: the
+  provider may already have registered the webhook. A 429 is still retried.
 - Default: 3 retries (4 attempts in total); a negative count is treated as 0. Backoff is 1s, 2s,
   4s, ... capped at 10s, plus up to 1s of random jitter.
 - Waits between attempts (backoff and `Retry-After`) stop as soon as `ctx` is done, returning a
   `*TimeoutError`.
+
+## What's New in 1.15.0
+
+Connected sources. No signature or existing field changed.
+
+- `Sources.Connect`, `GetConnection`, `UpdateConnection`, `Disconnect`, `RunRecovery` and
+  `ListRecoveryItems`, with `SourceConnection`, `RecoveryRun`, `RecoveryItem`,
+  `ConnectSourceResult` and `DisconnectSourceResult`.
+- `Source.Connection` (a `*SourceConnectionSummary`), and `Recovery` on `EventDetail` and on
+  `EventDebugInfo.Event`.
+- `APIError.Reason`: the body's `reason`, such as why `RunRecovery` was refused. A
+  `*RateLimitError` without a `Retry-After` header takes `RetryAfter` from the body's
+  `retryAfter`.
+- `WithDebug` also redacts the string value of any JSON key named `credential` or ending in
+  `Credential`.
 
 ## What's New in 1.14.0
 

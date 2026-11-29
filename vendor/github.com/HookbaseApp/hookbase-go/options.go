@@ -77,6 +77,21 @@ type requestConfig struct {
 	timeout        time.Duration
 	maxRetries     *int
 	idempotencyKey string
+	// noAmbiguousRetry marks a request that must not be resent after a failure that leaves its
+	// outcome unknown: a 5xx, a network error or a WithRequestTimeout deadline. A 429 is still
+	// retried. Only withoutAmbiguousRetry sets it; there is no public option for it.
+	noAmbiguousRetry bool
+}
+
+// withoutAmbiguousRetry sends a request once unless it gets a 429, which the API returns before
+// doing any work. It is for calls that act at a third party and are not idempotent there, such as
+// Sources.Connect, which registers a webhook at the provider: resending one after a 5xx or a
+// dropped connection could register a second webhook. Unlike WithRequestRetries(0), it keeps the
+// 429 retries.
+func withoutAmbiguousRetry() RequestOption {
+	return func(c *requestConfig) {
+		c.noAmbiguousRetry = true
+	}
 }
 
 // WithRequestTimeout bounds each attempt of a single request (connecting, sending and reading the

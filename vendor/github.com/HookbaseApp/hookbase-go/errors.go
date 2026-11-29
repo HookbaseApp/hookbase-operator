@@ -27,9 +27,15 @@ type ErrorDetails struct {
 
 // APIError is returned when the API responds with an error status code.
 type APIError struct {
-	Message   string
-	Status    int
-	Code      string
+	Message string
+	Status  int
+	// Code is the body's code (CONNECTION_CONFLICT, PROVIDER_CREDENTIAL_INVALID ...), or
+	// "unknown_error" when it has none.
+	Code string
+	// Reason is the body's reason, which some errors send to say more than Code does: a 409
+	// RECONCILE_REFUSED from Sources.RunRecovery says pending, credential_invalid, disabled,
+	// running or too_soon. Empty when the body has none.
+	Reason    string
 	RequestID string
 	Details   *ErrorDetails
 }

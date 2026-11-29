@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/url"
 )
 
@@ -206,8 +207,11 @@ type Source struct {
 	// CatalogProvider is the provider-catalog entry (GET /api/catalog/providers) the source was
 	// created from; nil when none was given. It is set on create only.
 	CatalogProvider *string `json:"catalogProvider"`
-	CreatedAt       string  `json:"createdAt"`
-	UpdatedAt       string  `json:"updatedAt"`
+	// Connection is set by Get and List when the source is connected to its provider (Stripe,
+	// GitHub or Paddle) with Connect; nil when it isn't. GetConnection reads the whole connection.
+	Connection *SourceConnectionSummary `json:"connection,omitempty"`
+	CreatedAt  string                   `json:"createdAt"`
+	UpdatedAt  string                   `json:"updatedAt"`
 
 	// The fields below name response keys the API has never sent. They decoded to the zero value
 	// on every version of this SDK that declared them, so reading one has always told you nothing
@@ -560,6 +564,417 @@ func (r *SourcesResource) GetPendingVerification(ctx context.Context, id string,
 // When none is waiting it returns a *NotFoundError.
 func (r *SourcesResource) AdoptPendingVerification(ctx context.Context, id string, opts ...RequestOption) error {
 	return r.t.do(ctx, "POST", "/api/sources/"+url.PathEscape(id)+"/pending-verification/adopt", nil, nil, nil, opts...)
+}
+
+// SourceConnectionStatus is the state of a source's connection to its provider. It is an open
+// string type: a status the API adds later decodes as is.
+type SourceConnectionStatus string
+
+const (
+	// ConnectionStatusPending: a connect is in progress.
+	ConnectionStatusPending SourceConnectionStatus = "pending"
+	// ConnectionStatusActive: the webhook is registered and in use.
+	ConnectionStatusActive SourceConnectionStatus = "active"
+	// ConnectionStatusError: the last recovery run failed; SourceConnection.LastError says why.
+	ConnectionStatusError SourceConnectionStatus = "error"
+	// ConnectionStatusCredentialInvalid: the provider refused the stored key. Replace it with
+	// UpdateConnection.
+	ConnectionStatusCredentialInvalid SourceConnectionStatus = "credential_invalid"
+)
+
+// RecoveryMethod is how connected-source recovery gets a missed event to its source. It is an open
+// string type.
+type RecoveryMethod string
+
+const (
+	// RecoverySelfIngest: Hookbase fetched the Stripe event and ingested it itself.
+	RecoverySelfIngest RecoveryMethod = "self_ingest"
+	// RecoveryRedelivery: GitHub was asked to redeliver the delivery.
+	RecoveryRedelivery RecoveryMethod = "redelivery"
+	// RecoveryReplay: Paddle was asked to replay the notification.
+	RecoveryReplay RecoveryMethod = "replay"
+)
+
+// RecoveryItemStatus is what became of an event recovery found missing. It is an open string type.
+type RecoveryItemStatus string
+
+const (
+	// RecoveryItemPending: requested or to be retried, and not arrived yet.
+	RecoveryItemPending RecoveryItemStatus = "pending"
+	// RecoveryItemRecovered: it reached the source.
+	RecoveryItemRecovered RecoveryItemStatus = "recovered"
+	// RecoveryItemGaveUp: 3 attempts failed, or the provider no longer has it.
+	RecoveryItemGaveUp RecoveryItemStatus = "gave_up"
+)
+
+// SourceConnectionSummary is what Get and List say about a source's connection to its provider
+// (Source.Connection). GetConnection reads the whole connection.
+type SourceConnectionSummary struct {
+	// Provider is stripe, github or paddle.
+	Provider SourceProvider         `json:"provider"`
+	Status   SourceConnectionStatus `json:"status"`
+	// Environment comes from the key: live or test (Stripe), live (GitHub), live or sandbox
+	// (Paddle).
+	Environment string `json:"environment"`
+	// ReconcileEnabled reports that recovery is on.
+	ReconcileEnabled bool `json:"reconcileEnabled"`
+}
+
+// SourceConnection is a source's connection to its provider (Stripe, GitHub or Paddle): the
+// webhook Hookbase registered with the stored API key, and the state of recovery. The key itself
+// is never returned; CredentialHint identifies it.
+type SourceConnection struct {
+	ID string `json:"id"`
+	// Provider is stripe, github or paddle.
+	Provider SourceProvider `json:"provider"`
+	// Environment comes from the key: live or test (Stripe), live (GitHub), live or sandbox
+	// (Paddle).
+	Environment string                 `json:"environment"`
+	Status      SourceConnectionStatus `json:"status"`
+	// CredentialHint is the key's prefix and its last 4 characters, e.g. "rk_live_…a1b2".
+	CredentialHint string `json:"credentialHint"`
+	// CredentialExpiresAt is when the key expires, where the provider says (GitHub fine-grained
+	// tokens); nil otherwise.
+	CredentialExpiresAt *string `json:"credentialExpiresAt"`
+	// AccountLabel names the provider account: "Stripe (live mode)", the GitHub "owner/repo" or
+	// organization, "Paddle (sandbox)". nil while a connect is pending.
+	AccountLabel *string `json:"accountLabel"`
+	// RemoteID is the provider's id for the webhook Hookbase created; nil until it is registered.
+	RemoteID *string `json:"remoteId"`
+	// Events are the event types the webhook was registered with; ["*"] for every event.
+	Events []string `json:"events"`
+	// PriorSourceSettings are the source's settings before connect changed them. Disconnect
+	// doesn't restore them. nil while a connect is pending.
+	PriorSourceSettings *SourcePriorSettings `json:"priorSourceSettings"`
+	// GitHubTarget is where a GitHub webhook is; nil for other providers.
+	GitHubTarget *GitHubTarget `json:"githubTarget"`
+	// ReconcileEnabled reports that recovery is on. It is on from connect; recovery runs only on
+	// Pro and Business plans.
+	ReconcileEnabled bool `json:"reconcileEnabled"`
+	// Running reports a recovery run (or a cleanup attempt) in progress.
+	Running bool `json:"running"`
+	// NextRunAt is when recovery is next due; nil when recovery is off or Status is pending or
+	// credential_invalid.
+	NextRunAt *string `json:"nextRunAt"`
+	LastRunAt *string `json:"lastRunAt"`
+	// LastRun is the last recovery run's result; nil before the first run.
+	LastRun *RecoveryRun `json:"lastRun"`
+	// LastError says why the last run failed, while Status is error or credential_invalid.
+	LastError           *string `json:"lastError"`
+	ConsecutiveFailures int     `json:"consecutiveFailures"`
+	// RecoveredTotal is the number of events recovery has got to the source since connect.
+	RecoveredTotal int    `json:"recoveredTotal"`
+	CreatedAt      string `json:"createdAt"`
+	UpdatedAt      string `json:"updatedAt"`
+}
+
+// SourcePriorSettings are a source's settings from before Connect set it up to verify the
+// provider's signatures.
+type SourcePriorSettings struct {
+	Provider                *SourceProvider `json:"provider"`
+	HadSigningSecret        bool            `json:"hadSigningSecret"`
+	RejectInvalidSignatures *bool           `json:"rejectInvalidSignatures"`
+	DedupEnabled            *bool           `json:"dedupEnabled"`
+	DedupStrategy           *DedupStrategy  `json:"dedupStrategy"`
+	DedupWindowHours        *int            `json:"dedupWindowHours"`
+	DedupCustomHeader       *string         `json:"dedupCustomHeader"`
+}
+
+// GitHubTarget is where a connected GitHub source's webhook is: Kind "repo" sets Owner and Repo,
+// Kind "org" sets Org.
+type GitHubTarget struct {
+	Kind  string `json:"kind"`
+	Owner string `json:"owner,omitempty"`
+	Repo  string `json:"repo,omitempty"`
+	Org   string `json:"org,omitempty"`
+}
+
+// RecoveryRun is the result of one recovery run (SourceConnection.LastRun).
+type RecoveryRun struct {
+	StartedAt  string `json:"startedAt"`
+	FinishedAt string `json:"finishedAt"`
+	// Found is the number of events the provider listed as not delivered.
+	Found int `json:"found"`
+	// AlreadyReceived is the number the source turned out to have received after all.
+	AlreadyReceived int `json:"alreadyReceived"`
+	// Recovered is the number that reached the source: Stripe events Hookbase ingested, and
+	// earlier redeliveries or replays that have since arrived.
+	Recovered int `json:"recovered"`
+	// Requested is the number of redeliveries (GitHub) and replays (Paddle) requested.
+	Requested int `json:"requested"`
+	// GaveUp is the number given up on: 3 attempts failed, or the provider no longer has them.
+	GaveUp int `json:"gaveUp"`
+	// Behind reports more to scan; the next run is due within 2 minutes instead of 15.
+	Behind bool `json:"behind"`
+	// StoppedReason says why the run ended: caught_up, behind, rate_limited, credential_invalid,
+	// provider_error, needs_action (something at the provider or on the source has to change;
+	// LastError says what), source_unavailable (the source is disabled), ingest_error or
+	// internal_error.
+	StoppedReason string `json:"stoppedReason"`
+	// DroppedBefore is set for Stripe only, when the scan skipped events from before this time,
+	// which were past the lookback window.
+	DroppedBefore *string `json:"droppedBefore,omitempty"`
+}
+
+// RecoveryItem is an event recovery found missing for a source, and what became of it (the
+// recovery ledger).
+type RecoveryItem struct {
+	// ProviderEventID is the provider's event id: evt_... (Stripe), the delivery guid (GitHub),
+	// the event id (Paddle).
+	ProviderEventID string             `json:"providerEventId"`
+	Method          RecoveryMethod     `json:"method"`
+	Status          RecoveryItemStatus `json:"status"`
+	Attempts        int                `json:"attempts"`
+	// ProviderRef is the provider's id for the delivery (GitHub) or notification (Paddle) that was
+	// retried; nil for Stripe.
+	ProviderRef *string `json:"providerRef"`
+	// EventID is the Hookbase event it arrived as, when known.
+	EventID       *string `json:"eventId"`
+	FirstSeenAt   string  `json:"firstSeenAt"`
+	LastAttemptAt *string `json:"lastAttemptAt"`
+	RecoveredAt   *string `json:"recoveredAt"`
+}
+
+// EventRecovery says how connected-source recovery got an event to its source
+// (EventDetail.Recovery).
+type EventRecovery struct {
+	// Method is self_ingest (Stripe), redelivery (GitHub) or replay (Paddle).
+	Method      RecoveryMethod `json:"method"`
+	RecoveredAt string         `json:"recoveredAt"`
+}
+
+// redactedCredential replaces a provider key when connection params are printed.
+const redactedCredential = "[REDACTED]"
+
+// ConnectSourceParams are the parameters for connecting a source to its provider.
+//
+// Credential is a provider API key. Printing the params (fmt with any verb, the log package, or
+// log/slog) shows it as [REDACTED], and WithDebug redacts it from the logged request; only the
+// request itself carries it.
+type ConnectSourceParams struct {
+	// Provider is required: stripe, github or paddle. It must match the source's provider when the
+	// source has one.
+	Provider SourceProvider `json:"provider"`
+	// Credential is required: a least-privilege provider API key (1 to 300 characters). Stripe: a
+	// restricted key (rk_live_ or rk_test_) with Webhook Endpoints: Write and Events: Read. GitHub:
+	// a fine-grained personal access token (github_pat_) limited to the repository or
+	// organization, with Webhooks: Read and write. Paddle: an API key (pdl_live_apikey_ or
+	// pdl_sdbx_apikey_) with notification_setting.write and notification.write. The key's prefix
+	// sets the connection's environment.
+	Credential string `json:"credential"`
+	// Events are the event types to subscribe the webhook to (1 to 300), in the provider's names:
+	// invoice.paid (Stripe), pull_request (GitHub), transaction.completed (Paddle). Omit it, or
+	// send ["*"] alone, for every event.
+	Events []string `json:"events,omitempty"`
+	// GitHubRepository is "owner/repo", for GitHub only. Give it or GitHubOrganization, not both.
+	GitHubRepository *string `json:"githubRepository,omitempty"`
+	// GitHubOrganization is an organization name, for GitHub only: a webhook on all its
+	// repositories.
+	GitHubOrganization *string `json:"githubOrganization,omitempty"`
+}
+
+// redactedConnectSourceParams has ConnectSourceParams' fields without its methods, so printing it
+// doesn't call Format again.
+type redactedConnectSourceParams ConnectSourceParams
+
+func (p ConnectSourceParams) redactedCopy() redactedConnectSourceParams {
+	r := redactedConnectSourceParams(p)
+	if r.Credential != "" {
+		r.Credential = redactedCredential
+	}
+	return r
+}
+
+// Format prints the params with Credential replaced by [REDACTED], for every verb (%v, %+v, %#v,
+// %s ...).
+func (p ConnectSourceParams) Format(f fmt.State, verb rune) {
+	fmt.Fprintf(f, fmt.FormatString(f, verb), p.redactedCopy())
+}
+
+// LogValue gives log/slog the params with Credential replaced by [REDACTED].
+func (p ConnectSourceParams) LogValue() slog.Value {
+	return slog.AnyValue(p.redactedCopy())
+}
+
+// UpdateSourceConnectionParams are the parameters for updating a source's connection. Set at least
+// one field; only the fields set are sent.
+//
+// Like ConnectSourceParams, printing the params shows Credential as [REDACTED].
+type UpdateSourceConnectionParams struct {
+	// Credential replaces the provider API key with one for the same provider account and
+	// environment, with the permissions Connect needs. Saving a key sets the status back to active,
+	// clears LastError and ConsecutiveFailures, and schedules a recovery run.
+	Credential *string `json:"credential,omitempty"`
+	// ReconcileEnabled turns recovery on or off. true needs a Pro or Business plan.
+	ReconcileEnabled *bool `json:"reconcileEnabled,omitempty"`
+}
+
+// redactedUpdateSourceConnectionParams has UpdateSourceConnectionParams' fields without its
+// methods.
+type redactedUpdateSourceConnectionParams UpdateSourceConnectionParams
+
+func (p UpdateSourceConnectionParams) redactedCopy() redactedUpdateSourceConnectionParams {
+	r := redactedUpdateSourceConnectionParams(p)
+	if r.Credential != nil {
+		r.Credential = Ptr(redactedCredential)
+	}
+	return r
+}
+
+// Format prints the params with Credential replaced by [REDACTED], for every verb.
+func (p UpdateSourceConnectionParams) Format(f fmt.State, verb rune) {
+	fmt.Fprintf(f, fmt.FormatString(f, verb), p.redactedCopy())
+}
+
+// LogValue gives log/slog the params with Credential replaced by [REDACTED].
+func (p UpdateSourceConnectionParams) LogValue() slog.Value {
+	return slog.AnyValue(p.redactedCopy())
+}
+
+// ConnectSourceResult is what Connect returns.
+type ConnectSourceResult struct {
+	Connection SourceConnection `json:"connection"`
+	// Warnings lists anything to fix at the provider or on the source: other webhooks that already
+	// deliver to this source (they sign with a different secret, so their deliveries now fail
+	// verification), or a Stripe source's IP allowlist, which would block recovered events.
+	Warnings []string `json:"warnings"`
+}
+
+// DisconnectSourceResult is what Disconnect returns. A provider failure doesn't fail the
+// disconnect; RemoteRemoved, Retrying and Message say what became of the webhook.
+type DisconnectSourceResult struct {
+	Success bool `json:"success"`
+	// RemoteRemoved reports that the provider's webhook is gone (or was already).
+	RemoteRemoved bool `json:"remoteRemoved"`
+	// Retrying reports that the webhook couldn't be removed now; Hookbase keeps trying in the
+	// background.
+	Retrying bool `json:"retrying"`
+	// Message says what happened to the webhook when it wasn't removed, e.g. that it must be
+	// deleted at the provider. nil when it was removed.
+	Message *string `json:"message"`
+}
+
+// ListRecoveryItemsParams are the parameters for listing a source's recovery items.
+type ListRecoveryItemsParams struct {
+	// Status keeps only items with this status. Omit it for all.
+	Status *RecoveryItemStatus `json:"status,omitempty"`
+	// Limit is the number of items, 1 to 100. Defaults to 50.
+	Limit *int `json:"limit,omitempty"`
+}
+
+func (p *ListRecoveryItemsParams) toQuery() url.Values {
+	if p == nil {
+		return nil
+	}
+	q := url.Values{}
+	if p.Status != nil {
+		q.Set("status", string(*p.Status))
+	}
+	if p.Limit != nil {
+		q.Set("limit", itoa(*p.Limit))
+	}
+	return q
+}
+
+// GetConnection returns the source's connection to its provider, or nil (and no error) when the
+// source isn't connected. An unknown source is a *NotFoundError.
+func (r *SourcesResource) GetConnection(ctx context.Context, id string, opts ...RequestOption) (*SourceConnection, error) {
+	var resp struct {
+		Connection *SourceConnection `json:"connection"`
+	}
+	if err := r.t.do(ctx, "GET", "/api/sources/"+url.PathEscape(id)+"/connection", nil, nil, &resp, opts...); err != nil {
+		return nil, err
+	}
+	return resp.Connection, nil
+}
+
+// Connect connects the source to its provider (Stripe, GitHub or Paddle) with a least-privilege
+// API key. Hookbase registers a webhook at the source's ingest URL, takes its signing secret, and
+// sets the source up to verify it (PriorSourceSettings records what it changed). While the source
+// is connected, changing its signing secret, provider or duplicate-detection settings is a 409
+// (*ConflictError, Code SOURCE_CONNECTED). Admin or owner only; an API key needs the write scope.
+// Attempts share a limit with key updates of 10 an hour per organization.
+//
+// The request is sent once unless it gets a 429: after a 5xx, a network error or a
+// WithRequestTimeout deadline it is not resent, since the provider may already have registered
+// the webhook. A 503 with Code CONNECT_OUTCOME_UNKNOWN (an *APIError) means Hookbase couldn't
+// confirm the outcome; call GetConnection in a minute and connect again only if it is still nil.
+//
+// Errors carry the body's code in APIError.Code: a 400 *ValidationError is INVALID_CREDENTIAL (a
+// key of the wrong shape or kind) or invalid input; a 422 *ValidationError is
+// PROVIDER_CREDENTIAL_INVALID, PROVIDER_PERMISSION_DENIED, PROVIDER_NOT_FOUND or
+// PROVIDER_REJECTED; a 409 *ConflictError is CONNECTION_CONFLICT; a 429 *RateLimitError is
+// RATE_LIMITED or PROVIDER_RATE_LIMITED; a 502 is PROVIDER_UNAVAILABLE; a 503 is
+// CONNECT_OUTCOME_UNKNOWN or RATE_LIMIT_UNAVAILABLE.
+func (r *SourcesResource) Connect(ctx context.Context, id string, params *ConnectSourceParams, opts ...RequestOption) (*ConnectSourceResult, error) {
+	if params == nil {
+		return nil, &Error{Message: "hookbase: Sources.Connect requires params with a Provider and a Credential"}
+	}
+	var resp ConnectSourceResult
+	opts = append([]RequestOption{withoutAmbiguousRetry()}, opts...)
+	if err := r.t.do(ctx, "PUT", "/api/sources/"+url.PathEscape(id)+"/connection", nil, params, &resp, opts...); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// UpdateConnection replaces the connection's provider API key, turns recovery on or off, or both,
+// and returns the updated connection. A source that isn't connected is a *NotFoundError. Admin or
+// owner only.
+//
+// With a Credential it is sent once unless it gets a 429, as Connect is, and shares Connect's
+// rate limit; with only ReconcileEnabled it is retried like any other update.
+func (r *SourcesResource) UpdateConnection(ctx context.Context, id string, params *UpdateSourceConnectionParams, opts ...RequestOption) (*SourceConnection, error) {
+	if params == nil {
+		return nil, &Error{Message: "hookbase: Sources.UpdateConnection requires params with a Credential or ReconcileEnabled"}
+	}
+	if params.Credential != nil {
+		opts = append([]RequestOption{withoutAmbiguousRetry()}, opts...)
+	}
+	var resp struct {
+		Connection SourceConnection `json:"connection"`
+	}
+	if err := r.t.do(ctx, "PATCH", "/api/sources/"+url.PathEscape(id)+"/connection", nil, params, &resp, opts...); err != nil {
+		return nil, err
+	}
+	return &resp.Connection, nil
+}
+
+// Disconnect disconnects the source from its provider: Hookbase deletes the webhook it registered
+// and the stored key, and recovery stops. The source keeps its current settings, signing secret
+// included. A source that isn't connected is a *NotFoundError; one with a connect in progress is
+// a *ConflictError (CONNECTION_CONFLICT). Admin or owner only.
+func (r *SourcesResource) Disconnect(ctx context.Context, id string, opts ...RequestOption) (*DisconnectSourceResult, error) {
+	var resp DisconnectSourceResult
+	if err := r.t.do(ctx, "DELETE", "/api/sources/"+url.PathEscape(id)+"/connection", nil, nil, &resp, opts...); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// RunRecovery queues a recovery run for the source within the next minute, instead of at the next
+// scheduled one; read GetConnection's LastRun for its result. It needs a Pro or Business plan (a
+// *ForbiddenError otherwise). A source that isn't connected is a *NotFoundError. A refusal is a
+// *ConflictError with Code RECONCILE_REFUSED and a Reason: pending, credential_invalid, disabled,
+// running or too_soon.
+func (r *SourcesResource) RunRecovery(ctx context.Context, id string, opts ...RequestOption) error {
+	return r.t.do(ctx, "POST", "/api/sources/"+url.PathEscape(id)+"/connection/reconcile", nil, nil, nil, opts...)
+}
+
+// ListRecoveryItems returns the source's recovery ledger, newest first: the events recovery found
+// missing and what became of each. Items are kept for 35 days after their last change. The list
+// is empty when the source isn't connected.
+func (r *SourcesResource) ListRecoveryItems(ctx context.Context, id string, params *ListRecoveryItemsParams, opts ...RequestOption) ([]RecoveryItem, error) {
+	var resp struct {
+		Items []RecoveryItem `json:"items"`
+	}
+	if err := r.t.do(ctx, "GET", "/api/sources/"+url.PathEscape(id)+"/connection/items", params.toQuery(), nil, &resp, opts...); err != nil {
+		return nil, err
+	}
+	if resp.Items == nil {
+		resp.Items = []RecoveryItem{}
+	}
+	return resp.Items, nil
 }
 
 // Export exports sources as JSON.

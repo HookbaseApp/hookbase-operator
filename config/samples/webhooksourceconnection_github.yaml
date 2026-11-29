@@ -1,0 +1,25 @@
+# Connects a GitHub source to one repository. For every repository of an organization, use
+# `github: {org: my-org}` instead of owner and repo.
+#
+# Create a fine-grained personal access token limited to the repository (or organization) with
+# Webhooks: Read and write, then store it:
+#
+#   kubectl create secret generic github-connection-token --from-literal=credential=github_pat_...
+apiVersion: hookbase.io/v1alpha1
+kind: WebhookSourceConnection
+metadata:
+  name: github-webhooks
+spec:
+  # The WebhookSource in webhooksource_github.yaml (provider: github). While it is connected, its
+  # signingSecretRef, dedupStrategy and dedupWindowHours are not applied; its Connected condition
+  # lists them.
+  sourceRef: github-webhooks
+  provider: github
+  credentialSecretRef:
+    name: github-connection-token
+  github:                      # immutable
+    owner: my-org
+    repo: my-repo
+  events:
+    - push
+    - pull_request

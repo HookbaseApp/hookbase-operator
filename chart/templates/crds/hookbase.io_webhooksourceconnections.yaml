@@ -1,0 +1,165 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: webhooksourceconnections.hookbase.io
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.16.0
+  labels:
+    {{- include "hookbase-operator.labels" . | nindent 4 }}
+spec:
+  group: hookbase.io
+  names:
+    kind: WebhookSourceConnection
+    listKind: WebhookSourceConnectionList
+    plural: webhooksourceconnections
+    singular: webhooksourceconnection
+    shortNames:
+      - wsconn
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Source
+          type: string
+          jsonPath: .spec.sourceRef
+        - name: Provider
+          type: string
+          jsonPath: .spec.provider
+        - name: Status
+          type: string
+          jsonPath: .status.status
+        - name: Account
+          type: string
+          jsonPath: .status.accountLabel
+        - name: Ready
+          type: string
+          jsonPath: .status.conditions[?(@.type=="Ready")].status
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: "A WebhookSource's connection to its provider (Stripe, GitHub or Paddle). Hookbase registers the provider's webhook with the given API key, takes its signing secret, and recovers events the provider failed to deliver."
+          required: [spec]
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              type: object
+              required: [sourceRef, provider, credentialSecretRef]
+              x-kubernetes-validations:
+                - rule: "self.sourceRef == oldSelf.sourceRef"
+                  message: spec.sourceRef cannot change after creation
+                - rule: "self.provider == oldSelf.provider"
+                  message: spec.provider cannot change after creation
+                - rule: "has(self.events) == has(oldSelf.events) && (!has(self.events) || self.events == oldSelf.events)"
+                  message: spec.events cannot be added, changed or removed after creation
+                - rule: "has(self.github) == has(oldSelf.github) && (!has(self.github) || self.github == oldSelf.github)"
+                  message: spec.github cannot be added, changed or removed after creation
+                - rule: "self.provider == 'github' ? has(self.github) : !has(self.github)"
+                  message: spec.github is required for provider github, and only allowed for it
+              properties:
+                sourceRef:
+                  type: string
+                  minLength: 1
+                  description: "Name of the WebhookSource in the same namespace to connect. Its provider must be this provider. The connection uses the source's apiKeyRef and is owned by the source."
+                provider:
+                  type: string
+                  enum: [stripe, github, paddle]
+                credentialSecretRef:
+                  type: object
+                  required: [name]
+                  description: "Secret key (default key \"credential\") holding a least-privilege provider API key: a Stripe restricted key (rk_live_ or rk_test_) with Webhook Endpoints: Write and Events: Read; a GitHub fine-grained token (github_pat_) with Webhooks: Read and write; a Paddle API key with notification_setting.write and notification.write. Sent on connect and whenever the Secret changes; never written."
+                  properties:
+                    name:
+                      type: string
+                    key:
+                      type: string
+                events:
+                  type: array
+                  description: "Event types to subscribe the provider's webhook to, in the provider's naming. Omit for every event."
+                  minItems: 1
+                  maxItems: 300
+                  x-kubernetes-validations:
+                    - rule: "!self.exists(e, e == '*') || self.size() == 1"
+                      message: "\"*\" means every event; give it alone"
+                  items:
+                    type: string
+                    maxLength: 100
+                    pattern: '^(\*|[a-z0-9_]+(\.[a-z0-9_]+)*)$'
+                github:
+                  type: object
+                  description: "Where the GitHub webhook goes: owner and repo, or org. Required for provider github, and only allowed for it."
+                  x-kubernetes-validations:
+                    - rule: "has(self.org) ? !has(self.owner) && !has(self.repo) : has(self.owner) && has(self.repo)"
+                      message: github takes owner and repo, or org
+                  properties:
+                    owner:
+                      type: string
+                      minLength: 1
+                      maxLength: 39
+                      pattern: '^[A-Za-z0-9-]+$'
+                    repo:
+                      type: string
+                      minLength: 1
+                      maxLength: 100
+                      pattern: '^[A-Za-z0-9._-]+$'
+                    org:
+                      type: string
+                      minLength: 1
+                      maxLength: 39
+                      pattern: '^[A-Za-z0-9-]+$'
+                reconcileEnabled:
+                  type: boolean
+                  description: "Turns recovery of events the provider failed to deliver on or off. Unset leaves the connection's current setting; a new connection has recovery on."
+            status:
+              type: object
+              properties:
+                sourceId:
+                  type: string
+                status:
+                  type: string
+                environment:
+                  type: string
+                accountLabel:
+                  type: string
+                remoteId:
+                  type: string
+                credentialHint:
+                  type: string
+                credentialRefVersion:
+                  type: string
+                observedGeneration:
+                  type: integer
+                  format: int64
+                lastSyncTime:
+                  type: string
+                  format: date-time
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+                      observedGeneration:
+                        type: integer
+                        format: int64

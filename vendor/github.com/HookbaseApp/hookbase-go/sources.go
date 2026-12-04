@@ -138,6 +138,30 @@ const (
 	DedupNone           DedupStrategy = "none"
 )
 
+// SourceVerificationMethod is how ingest checks a source's requests. It is an open string type: a
+// method the API adds later decodes as is.
+//
+// With bearer, basic or header, the source's signing secret is the static credential the sender
+// puts in a header, instead of a key the provider signs with. Omit SigningSecret on create and the
+// API generates one, returned once; RevealSecret and RotateSecret work as for a signing secret. A
+// credential you supply must be 16 to 1024 visible ASCII characters with at least 8 distinct ones
+// (for basic, the password), checked by the API. Providers verified with a key they publish or a
+// certificate the request points at (wise and aws-sns, for example) can't use these methods (400).
+type SourceVerificationMethod string
+
+const (
+	// VerificationMethodSignature checks the provider's signature scheme. The default.
+	VerificationMethodSignature SourceVerificationMethod = "signature"
+	// VerificationMethodBearer checks Authorization: Bearer <signing secret>.
+	VerificationMethodBearer SourceVerificationMethod = "bearer"
+	// VerificationMethodBasic checks Authorization: Basic <signing secret>. Supply the secret as
+	// "username:password" or its base64; the API stores the base64.
+	VerificationMethodBasic SourceVerificationMethod = "basic"
+	// VerificationMethodHeader checks that the header named by VerificationHeader carries the
+	// signing secret exactly.
+	VerificationMethodHeader SourceVerificationMethod = "header"
+)
+
 // IPFilterMode represents the IP filter mode.
 type IPFilterMode string
 
@@ -210,8 +234,15 @@ type Source struct {
 	// Connection is set by Get and List when the source is connected to its provider (Stripe,
 	// GitHub or Paddle) with Connect; nil when it isn't. GetConnection reads the whole connection.
 	Connection *SourceConnectionSummary `json:"connection,omitempty"`
-	CreatedAt  string                   `json:"createdAt"`
-	UpdatedAt  string                   `json:"updatedAt"`
+	// VerificationMethod is how requests are checked: VerificationMethodSignature (the provider's
+	// scheme), or bearer, basic or header, where the signing secret is a static credential. Set by
+	// Create, Get and List; empty from an API older than header auth, which means signature.
+	VerificationMethod SourceVerificationMethod `json:"verificationMethod,omitempty"`
+	// VerificationHeader is the header a VerificationMethodHeader source reads its token from,
+	// lowercase; nil for every other method.
+	VerificationHeader *string `json:"verificationHeader"`
+	CreatedAt          string  `json:"createdAt"`
+	UpdatedAt          string  `json:"updatedAt"`
 
 	// The fields below name response keys the API has never sent. They decoded to the zero value
 	// on every version of this SDK that declared them, so reading one has always told you nothing
@@ -244,12 +275,14 @@ type CreateSourceParams struct {
 	// SigningSecret supplies the secret the provider signs with. What it must be depends on the
 	// provider (see SourceProvider): vendor-issued secrets are required for some providers and
 	// format-checked, built-in key providers refuse one with a 400, and for operator-chosen
-	// secrets omitting it makes the API generate one, returned once on the created source.
+	// secrets omitting it makes the API generate one, returned once on the created source. With a
+	// VerificationMethod other than signature it is the static credential instead.
 	SigningSecret *string `json:"signingSecret,omitempty"`
 	// VerifyToken is the Meta verify token (whatsapp only; any other provider is a 400). Omit it,
 	// or send "", and the API generates one, returned once on the created source.
 	VerifyToken *string `json:"verifyToken,omitempty"`
-	// RejectInvalidSignatures rejects events whose signature fails verification. Defaults to false.
+	// RejectInvalidSignatures rejects events whose signature fails verification. Defaults to false,
+	// or to true with a VerificationMethod other than signature.
 	RejectInvalidSignatures *bool          `json:"rejectInvalidSignatures,omitempty"`
 	RateLimitPerMinute      *int           `json:"rateLimitPerMinute,omitempty"`
 	IPFilterMode            *IPFilterMode  `json:"ipFilterMode,omitempty"`
@@ -270,6 +303,15 @@ type CreateSourceParams struct {
 	// template that saves as a custom HMAC source. The API rejects an id not in the catalog, and
 	// it cannot be changed after creation (UpdateSourceParams has no such field).
 	CatalogProvider *string `json:"catalogProvider,omitempty"`
+	// VerificationMethod checks a static credential in a header instead of the provider's
+	// signature (see SourceVerificationMethod); nil uses VerificationMethodSignature. With bearer,
+	// basic or header, SigningSecret is that credential (omit it and the API generates one), and
+	// RejectInvalidSignatures defaults to true.
+	VerificationMethod *SourceVerificationMethod `json:"verificationMethod,omitempty"`
+	// VerificationHeader is the header the sender puts the token in, e.g. "X-Webhook-Token".
+	// Required with VerificationMethodHeader and not allowed with any other method (a 400 either
+	// way). The API stores it lowercase and refuses some names, such as ones ingest stores.
+	VerificationHeader *string `json:"verificationHeader,omitempty"`
 }
 
 // SourceField names one source setting, for UpdateSourceParams.Clear.
@@ -296,6 +338,10 @@ const (
 	SourceDedupWindowHours   SourceField = "dedupWindowHours"
 	SourceDedupCustomHeader  SourceField = "dedupCustomHeader"
 	SourceAllowedMethods     SourceField = "allowedMethods"
+	// SourceVerificationHeader clears the verification header. Only a source that is not (or is
+	// no longer, in the same update) VerificationMethodHeader can be without one; the API stores
+	// none for the other methods anyway.
+	SourceVerificationHeader SourceField = "verificationHeader"
 )
 
 // clearableSourceFields is the allowlist behind Clear: the fields updateSourceSchema in the API
@@ -314,6 +360,7 @@ var clearableSourceFields = map[SourceField]bool{
 	SourceDedupWindowHours:   true,
 	SourceDedupCustomHeader:  true,
 	SourceAllowedMethods:     true,
+	SourceVerificationHeader: true,
 }
 
 // UpdateSourceParams are the parameters for updating a source.
@@ -328,6 +375,7 @@ type UpdateSourceParams struct {
 	// SigningSecret replaces the signing secret, subject to the same per-provider rules as on
 	// create. Switching Provider to one with a vendor-issued secret needs the new secret in the
 	// same update (a 400 otherwise). To clear it, use Clear: []SourceField{SourceSigningSecret}.
+	// On a bearer, basic or header source it is the static credential, which can't be cleared.
 	SigningSecret *string `json:"signingSecret,omitempty"`
 	// VerifyToken sets the Meta verify token (whatsapp only; any other provider is a 400). To have
 	// the API generate a fresh one, use Clear: []SourceField{SourceVerifyToken}, or
@@ -347,6 +395,18 @@ type UpdateSourceParams struct {
 	TransientMode           *bool          `json:"transientMode,omitempty"`
 	// AllowedMethods restricts the ingest endpoint to these HTTP verbs. Omit for any method.
 	AllowedMethods []string `json:"allowedMethods,omitempty"`
+	// VerificationMethod switches how requests are checked (see SourceVerificationMethod). Moving
+	// to bearer, basic or header needs the new credential as SigningSecret in the same update,
+	// except between bearer and header, which share a plain token and keep it. Moving to one of
+	// them from the signature also turns RejectInvalidSignatures on unless the update sets it.
+	// Moving back to signature needs the provider's signing secret in the same update for most
+	// providers. A missing secret is a 400 either way.
+	VerificationMethod *SourceVerificationMethod `json:"verificationMethod,omitempty"`
+	// VerificationHeader sets the header a VerificationMethodHeader source reads its token from.
+	// Required when switching to header (nil then keeps the header of a source already using
+	// header), and not allowed with any other method. Moving to another method drops it. To send
+	// a null, use Clear: []SourceField{SourceVerificationHeader}.
+	VerificationHeader *string `json:"verificationHeader,omitempty"`
 
 	// Clear names settings to send as an explicit JSON null. Every other field on this struct is a
 	// pointer or a slice, where nil means "leave this alone", so nil cannot also mean "set this

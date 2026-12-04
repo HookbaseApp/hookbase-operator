@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	hookbasesdk "github.com/HookbaseApp/hookbase-go"
@@ -153,6 +154,17 @@ func (r *WebhookRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		failoverIDs = append(failoverIDs, id)
 	}
 
+	// spec.sampleRate is a decimal string; the CRD's pattern and CEL rule keep it in range, and this
+	// catches one written while an older CRD (without them) was installed.
+	sampleRate, err := parseSampleRate(route.Spec.SampleRate)
+	if err != nil {
+		hookbasev1alpha1.SetCondition(&route.Status.Conditions, hookbasev1alpha1.ConditionReady,
+			metav1.ConditionFalse, "InvalidSpec", err.Error(), route.Generation)
+		_ = r.Status().Update(ctx, &route)
+		metrics.ReconcileTotal.WithLabelValues("WebhookRoute", "error").Inc()
+		return ctrl.Result{}, nil
+	}
+
 	if route.Status.RouteID == "" {
 		// CREATE
 		params := &hookbasesdk.CreateRouteParams{
@@ -167,6 +179,7 @@ func (r *WebhookRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			IsActive:               route.Spec.IsActive,
 			FailoverDestinationIDs: failoverIDs,
 			HoldOnCircuitOpen:      route.Spec.HoldOnCircuitOpen,
+			SampleRate:             sampleRate,
 		}
 		if route.Spec.FilterLogic != "" {
 			params.FilterLogic = &route.Spec.FilterLogic
@@ -183,13 +196,10 @@ func (r *WebhookRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		apiRoute, err := sdkClient.Routes.Create(ctx, params)
 		if err != nil {
 			log.Error(err, "failed to create route")
-			hookbasev1alpha1.SetCondition(&route.Status.Conditions, hookbasev1alpha1.ConditionReady,
-				metav1.ConditionFalse, "CreateFailed", err.Error(), route.Generation)
-			_ = r.Status().Update(ctx, &route)
-			metrics.ReconcileTotal.WithLabelValues("WebhookRoute", "error").Inc()
-			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+			return r.apiFailure(ctx, &route, "CreateFailed", "create", err)
 		}
 		route.Status.RouteID = apiRoute.ID
+		applyRouteMode(&route.Status, apiRoute)
 		log.Info("created route", "routeId", apiRoute.ID)
 	} else {
 		// UPDATE
@@ -205,6 +215,9 @@ func (r *WebhookRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			IsActive:               route.Spec.IsActive,
 			FailoverDestinationIDs: failoverIDs,
 			HoldOnCircuitOpen:      route.Spec.HoldOnCircuitOpen,
+			// Sent only when set. The API has no null for it, so removing it from the spec leaves
+			// the route's rate as it is.
+			SampleRate: sampleRate,
 		}
 		// The SDK omits an empty failover list, which leaves the server's alone, so removing every
 		// failoverDestinationRef needs an explicit null. Only when the spec names none: refs that
@@ -231,11 +244,18 @@ func (r *WebhookRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 				_ = r.Status().Update(ctx, &route)
 				return ctrl.Result{Requeue: true}, nil
 			}
-			hookbasev1alpha1.SetCondition(&route.Status.Conditions, hookbasev1alpha1.ConditionReady,
-				metav1.ConditionFalse, "UpdateFailed", err.Error(), route.Generation)
-			_ = r.Status().Update(ctx, &route)
-			metrics.ReconcileTotal.WithLabelValues("WebhookRoute", "error").Inc()
-			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+			log.Error(err, "failed to update route", "routeId", route.Status.RouteID)
+			return r.apiFailure(ctx, &route, "UpdateFailed", "update", err)
+		}
+
+		// PATCH answers {success: true}, so the route is read back for its mode and the sample rate
+		// Hookbase kept (it rounds to steps of 0.0001): one GET per reconcile. A failed read leaves
+		// the last values in status; the update itself went through.
+		got, err := sdkClient.Routes.Get(ctx, route.Status.RouteID)
+		if err != nil {
+			log.Error(err, "failed to read route back after update", "routeId", route.Status.RouteID)
+		} else {
+			applyRouteMode(&route.Status, got)
 		}
 	}
 
@@ -263,6 +283,65 @@ func (r *WebhookRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	_ = r.Status().Update(ctx, &route)
 	metrics.ReconcileTotal.WithLabelValues("WebhookRoute", "success").Inc()
 	return ctrl.Result{RequeueAfter: r.RequeueAfter}, nil
+}
+
+// Route error codes the API answers with that a manifest change has to resolve.
+const (
+	codeRoutePurposeConflict = "ROUTE_PURPOSE_CONFLICT"
+	codeSampleRateNotAllowed = "SAMPLE_RATE_NOT_ALLOWED"
+)
+
+// apiFailure reports a failed create or update on the Ready condition and requeues (see the
+// package-level apiFailure). Two refusals get their own reason and say what to change: moving the
+// route between a live and a shadow destination (409 ROUTE_PURPOSE_CONFLICT) and a sampleRate on a
+// live route (400 SAMPLE_RATE_NOT_ALLOWED). Neither is sent again before the requeue, and a change
+// to the manifest reconciles at once.
+func (r *WebhookRouteReconciler) apiFailure(ctx context.Context, route *hookbasev1alpha1.WebhookRoute, reason, action string, err error) (ctrl.Result, error) {
+	detail, wait := apiFailure(err)
+	message := fmt.Sprintf("Failed to %s the route: %s", action, detail)
+	switch apiErrorCode(err) {
+	case codeRoutePurposeConflict:
+		reason = "RoutePurposeConflict"
+		message = fmt.Sprintf("Hookbase won't move the route between a live and a shadow destination: a route's mode is "+
+			"its destination's purpose and can't change. Point destinationRef back at a destination with the route's "+
+			"current purpose (status.mode), or delete this WebhookRoute and create a new one for %q. %s",
+			route.Spec.DestinationRef, detail)
+	case codeSampleRateNotAllowed:
+		reason = "SampleRateNotAllowed"
+		message = fmt.Sprintf("spec.sampleRate is only for shadow routes, and destination %q is a live destination. "+
+			"Remove spec.sampleRate, or route to a shadow destination (spec.purpose: shadow) instead. %s",
+			route.Spec.DestinationRef, detail)
+	}
+	hookbasev1alpha1.SetCondition(&route.Status.Conditions, hookbasev1alpha1.ConditionReady,
+		metav1.ConditionFalse, reason, message, route.Generation)
+	_ = r.Status().Update(ctx, route)
+	metrics.ReconcileTotal.WithLabelValues("WebhookRoute", "error").Inc()
+	return ctrl.Result{RequeueAfter: wait}, nil
+}
+
+// parseSampleRate reads spec.sampleRate: nil when it is unset, otherwise a value from 0.0001 to 1.
+func parseSampleRate(s string) (*float64, error) {
+	if s == "" {
+		return nil, nil
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || v < 0.0001 || v > 1 {
+		return nil, fmt.Errorf("spec.sampleRate %q must be a decimal from 0.0001 to 1", s)
+	}
+	return &v, nil
+}
+
+// applyRouteMode copies the route's mode and sample rate as Hookbase reports them into status. An
+// API older than shadow traffic sends no mode, which means live; an unknown mode is kept as is.
+func applyRouteMode(status *hookbasev1alpha1.WebhookRouteStatus, apiRoute *hookbasesdk.Route) {
+	status.Mode = string(apiRoute.Mode)
+	if status.Mode == "" {
+		status.Mode = string(hookbasesdk.DestinationPurposeLive)
+	}
+	status.SampleRate = ""
+	if apiRoute.SampleRate != nil {
+		status.SampleRate = strconv.FormatFloat(*apiRoute.SampleRate, 'f', -1, 64)
+	}
 }
 
 func (r *WebhookRouteReconciler) resolveSourceRef(ctx context.Context, namespace, name string) (string, error) {

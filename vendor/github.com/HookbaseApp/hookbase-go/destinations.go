@@ -51,6 +51,22 @@ const (
 	DestinationBridge DestinationType = "bridge"
 )
 
+// DestinationPurpose says what a destination is for. It is an open string type: a value the API
+// adds later decodes as is.
+type DestinationPurpose string
+
+const (
+	// DestinationPurposeLive: the destination gets production deliveries. The default.
+	DestinationPurposeLive DestinationPurpose = "live"
+	// DestinationPurposeShadow: the destination gets sampled copies of production events, with
+	// personal data replaced by realistic fakes, and never a production delivery. Each copy is sent
+	// once, with no retries; Routes.ListShadowDeliveries shows what became of it. Point one at a
+	// tunnel or a preview deployment. A shadow destination must be an HTTP destination without a
+	// static IP, and its URL an external host or exactly one of the organization's own tunnel URLs
+	// (…/t/<subdomain>…). Pro and Business plans only.
+	DestinationPurposeShadow DestinationPurpose = "shadow"
+)
+
 // BridgeEventTypeSource says where a bridge destination takes the event type it publishes from.
 type BridgeEventTypeSource string
 
@@ -184,6 +200,10 @@ type Destination struct {
 	// SigningSecret is set only on the destination Create returns, which is the one time it is
 	// shown. Receivers verify deliveries with it (NewWebhook). Use RevealSecret to read it later.
 	SigningSecret string `json:"signingSecret,omitempty"`
+	// Purpose is DestinationPurposeLive or DestinationPurposeShadow, set by Create, Get and List.
+	// It never changes after creation. Empty from an API older than shadow traffic, which means
+	// live.
+	Purpose DestinationPurpose `json:"purpose,omitempty"`
 
 	// The fields below name response keys the API has never sent — there are no such columns on the
 	// destinations table (api/migrations/0001_schema.sql), so they decoded to the zero value on
@@ -244,6 +264,12 @@ type CreateDestinationParams struct {
 	UseStaticIP        *bool          `json:"useStaticIp,omitempty"`
 	BatchSize          *int           `json:"batchSize,omitempty"`
 	BatchWindowSeconds *int           `json:"batchWindowSeconds,omitempty"`
+	// Purpose makes a shadow destination (DestinationPurposeShadow), which gets sampled, scrubbed
+	// copies instead of deliveries; nil makes a live one. It can't be changed later. A shadow
+	// destination needs Type http (or nil) and no static IP: the API answers 400 with Code
+	// SHADOW_DESTINATION_HTTP_ONLY, SHADOW_STATIC_IP_UNSUPPORTED, SHADOW_URL_REFUSED or
+	// SHADOW_TUNNEL_NOT_FOUND otherwise, and 403 FEATURE_DISABLED on a plan without shadow traffic.
+	Purpose *DestinationPurpose `json:"purpose,omitempty"`
 
 	// The fields below are tagged json:"-" and never reach the wire. The create schema is becoming
 	// strict, so a key it does not accept is a 400 rather than a silently dropped setting. They are
@@ -379,6 +405,10 @@ type UpdateDestinationParams struct {
 	UseStaticIP        *bool          `json:"useStaticIp,omitempty"`
 	BatchSize          *int           `json:"batchSize,omitempty"`
 	BatchWindowSeconds *int           `json:"batchWindowSeconds,omitempty"`
+	// Purpose can't change. Leave it nil, and it is not sent. Set, it asserts the destination's
+	// purpose: the same value is accepted and changes nothing, and any other is a 409
+	// *ConflictError with Code PURPOSE_IMMUTABLE (create a new destination instead).
+	Purpose *DestinationPurpose `json:"purpose,omitempty"`
 
 	// As on CreateDestinationParams: tagged json:"-", kept for compilation, and Timeout still takes
 	// effect through the field its notice names. The update route ignores unknown keys instead of

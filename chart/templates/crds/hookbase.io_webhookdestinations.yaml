@@ -23,6 +23,7 @@ spec:
         - {name: Destination ID, type: string, jsonPath: .status.destinationId}
         - {name: Type, type: string, jsonPath: .spec.type}
         - {name: URL, type: string, jsonPath: .spec.url}
+        - {name: Purpose, type: string, jsonPath: .status.purpose}
         - {name: Ready, type: string, jsonPath: ".status.conditions[?(@.type==\"Ready\")].status"}
         - {name: Age, type: date, jsonPath: .metadata.creationTimestamp}
       schema:
@@ -35,11 +36,18 @@ spec:
             spec:
               type: object
               required: [name]
+              x-kubernetes-validations:
+                - rule: "(has(self.purpose) ? self.purpose : '') == (has(oldSelf.purpose) ? oldSelf.purpose : '')"
+                  message: spec.purpose cannot be added, changed or removed after creation
               properties:
                 name: {type: string}
                 slug: {type: string}
                 description: {type: string}
                 type: {type: string, default: http, enum: [http, sqs, eventbridge, servicebus, pubsub, oci_queue, s3, r2, gcs, azure_blob, bridge]}
+                purpose:
+                  type: string
+                  enum: [live, shadow]
+                  description: "shadow makes a shadow destination: sampled, scrubbed copies of production events, sent once each, never a production delivery. live, or unset, gets deliveries. Sent on create only; cannot be added, changed or removed afterwards. A shadow destination must be type http without useStaticIp."
                 url: {type: string}
                 method: {type: string, default: POST, enum: [GET, POST, PUT, PATCH, DELETE]}
                 headers: {type: object, additionalProperties: {type: string}}
@@ -85,6 +93,7 @@ spec:
               properties:
                 destinationId: {type: string}
                 hasSigningSecret: {type: boolean}
+                purpose: {type: string}
                 observedGeneration: {type: integer, format: int64}
                 lastSyncTime: {type: string, format: date-time}
                 conditions: {type: array, items: {type: object, properties: {type: {type: string}, status: {type: string}, reason: {type: string}, message: {type: string}, lastTransitionTime: {type: string, format: date-time}, observedGeneration: {type: integer, format: int64}}}}

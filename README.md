@@ -6,6 +6,8 @@ A Kubernetes operator for managing [Hookbase](https://hookbase.app) webhook reso
 
 - **Declarative webhook management** — Define sources, destinations, routes, and tunnels as Kubernetes resources
 - **Connected sources** — Connect a Stripe, GitHub or Paddle source with a least-privilege API key: Hookbase registers the provider's webhook, takes its signing secret, and recovers missed events
+- **Shadow traffic** — Send a sample of production events, with personal data replaced by fakes, to a preview deployment or a tunnel through a shadow destination
+- **Header auth** — Verify senders that put a static credential in a header (bearer, basic or a named header) instead of signing
 - **Automatic reconciliation** — Operator syncs CRD state with the Hookbase API, with drift detection
 - **Agent sidecar** — WebSocket-based tunnel agent for forwarding webhooks to in-cluster services
 - **Admission webhooks** — Optional validation for CIDR ranges, slug immutability, and filter mutual exclusion
@@ -33,7 +35,7 @@ kubectl create secret generic hookbase-api-key \
   --from-literal=apiKey="whr_your_api_key_here"
 
 # Install the operator from a release tag (the chart is not published to a Helm repo)
-git clone --branch v0.6.0 https://github.com/HookbaseApp/hookbase-operator.git
+git clone --branch v0.7.0 https://github.com/HookbaseApp/hookbase-operator.git
 cd hookbase-operator
 
 helm install hookbase-operator ./chart \
@@ -81,6 +83,35 @@ Signing secrets and verify tokens:
   `verifyToken`.
 - `verifySignature` is a deprecated alias for `rejectInvalidSignatures`.
 
+Header auth: some senders can't sign, and send a static credential instead. `spec.verificationMethod`
+picks how ingest checks requests: `signature` (the provider's signature scheme, Hookbase's default),
+`bearer` (`Authorization: Bearer <credential>`), `basic` (`Authorization: Basic`, the credential
+being `username:password`) or `header` (the header `spec.verificationHeader` names carries it):
+
+```yaml
+spec:
+  name: Internal events
+  provider: generic
+  verificationMethod: header
+  verificationHeader: X-Webhook-Token   # required with header, and only allowed with it
+  signingSecretRef:
+    name: internal-events-token         # the credential, 16 to 1024 visible ASCII characters
+    key: token
+```
+
+- The credential is the source's signing secret: the `signingSecretRef` value, or, without one, a
+  credential Hookbase generates, stored in `<metadata.name>-signing-secret` under key
+  `signingSecret`. `rejectInvalidSignatures` defaults to true for these methods.
+- `verificationMethod` is sent only when set; unset leaves the source's current method.
+  `status.verificationMethod` and `status.verificationHeader` show what Hookbase has (it stores the
+  header name lowercase, and the operator compares it without regard to case).
+- Changing the method of an existing source needs the new credential in the same update (except
+  between `bearer` and `header`), so the operator sends `signingSecretRef` again whenever the method
+  changes. Without `signingSecretRef`, Hookbase refuses the change (reported on `Ready`); delete and
+  recreate the source, or add a `signingSecretRef`.
+- Moving from `header` to another method clears the source's header.
+- Providers verified with a key they publish (wise, aws-sns) can't use bearer, basic or header.
+
 Other fields:
 
 - `spec.catalogProvider` names the provider-catalog entry the source is made from (e.g. `stripe`),
@@ -94,7 +125,8 @@ its signing secret, provider and duplicate detection, and refuses changes to the
 then leaves `signingSecretRef`, `rejectInvalidSignatures` / `verifySignature`, `dedupWindowHours`,
 a `dedupStrategy` other than `auto`, and a `provider` other than the source's out of its updates;
 everything else is still applied. The `Connected` condition names the spec fields that are not
-applied, and `status.connection` shows the connection's provider, status and environment. The
+applied, and `status.connection` shows the connection's provider, status and environment. A
+`verificationMethod` other than the source's and any `verificationHeader` are left out too. The
 operator-owned `<metadata.name>-signing-secret` is not filled in or updated while connected.
 Disconnecting leaves the connected settings in place; the next reconcile applies the spec again,
 `signingSecretRef` included.
@@ -200,6 +232,29 @@ spec:
     eventTypePrefix: stripe.
 ```
 
+A shadow destination (`spec.purpose: shadow`) gets sampled copies of production events instead of
+deliveries: personal data in each copy is replaced by realistic fakes, and each is sent once, with no
+retries. Point one at a preview deployment, or at one of your tunnel URLs, to try a change against
+real traffic. Live routes are untouched.
+
+```yaml
+apiVersion: hookbase.io/v1alpha1
+kind: WebhookDestination
+metadata:
+  name: preview-shadow
+spec:
+  name: Stripe handler (PR preview)
+  slug: stripe-shadow-preview
+  purpose: shadow
+  url: https://pr-42.preview.example.com/webhooks/stripe
+```
+
+- `spec.purpose` is `live` or `shadow`; unset means live. It is sent on create only and cannot be
+  added, changed or removed afterwards (a CEL rule refuses the edit); delete and recreate the resource
+  instead. `status.purpose` shows what Hookbase has.
+- A shadow destination must be `type: http` without `useStaticIp`, and Hookbase checks its URL. Shadow
+  traffic needs a Pro or Business plan; a refusal is reported on `Ready`.
+
 ### WebhookRoute
 
 ```yaml
@@ -222,6 +277,19 @@ spec:
   it: the route keeps its current setting, and a new route gets the API's default, `true`.
 - Removing every `failoverDestinationRefs` entry clears the route's failover destinations in
   Hookbase.
+- A route to a shadow destination is a shadow route; `status.mode` shows `live` or `shadow`. A route
+  can't move between a live and a shadow destination: Hookbase answers 409 `ROUTE_PURPOSE_CONFLICT`,
+  and `Ready` is `False` with reason `RoutePurposeConflict` until `destinationRef` points back at a
+  destination of the route's mode, or the route is deleted and recreated. Shadow routes take no
+  failover destinations.
+- `spec.sampleRate` is the share of matching events a shadow route copies, as a decimal string from
+  `"0.0001"` to `"1"` with at most four decimal places (e.g. `"0.05"` for one in twenty). Unset, a
+  new shadow route copies every event. It is sent only when set: removing it from the manifest leaves
+  the route's current rate in place, so set `"1"` to copy every event again. `status.sampleRate` shows
+  the rate Hookbase has. A live route takes no rate: Hookbase answers 400 `SAMPLE_RATE_NOT_ALLOWED`,
+  reported as `Ready` reason `SampleRateNotAllowed`.
+- A request Hookbase refuses (400, 403, 409, 422) is retried after 5 minutes, or at once when the
+  resource changes; other failures after 30 seconds.
 
 ### WebhookTunnel
 
@@ -279,7 +347,7 @@ See [`chart/values.yaml`](chart/values.yaml) for all options.
 |-----|-------------|
 | `WebhookSource` | Webhook ingestion endpoint (e.g., GitHub, Stripe) |
 | `WebhookSourceConnection` | A source's connection to Stripe, GitHub or Paddle, made with a provider API key |
-| `WebhookDestination` | Where webhooks are delivered: an HTTP URL, a queue, object storage, or a bridge to outbound events |
+| `WebhookDestination` | Where webhooks are delivered: an HTTP URL, a queue, object storage, or a bridge to outbound events; or a shadow destination for sampled copies |
 | `WebhookRoute` | Routes events from source to destination |
 | `WebhookTunnel` | Tunnel for forwarding to in-cluster services |
 | `WebhookFilter` | Filter conditions for routing |

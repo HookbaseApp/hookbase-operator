@@ -2,6 +2,7 @@ package controller
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -14,7 +15,7 @@ import (
 )
 
 // fakeAPI is a stand-in for the Hookbase API. It records every request body and answers each
-// request with what handle returns.
+// request with what handle returns. Like the API, it gives every response its own X-Request-Id.
 type fakeAPI struct {
 	mu       sync.Mutex
 	requests []recorded
@@ -32,6 +33,7 @@ func (a *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	a.requests = append(a.requests, recorded{Method: r.Method, Path: r.URL.Path, Body: body})
 	status, resp := a.handle(r.Method, r.URL.Path)
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Request-Id", fmt.Sprintf("req_%d", len(a.requests)))
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(resp)
 }

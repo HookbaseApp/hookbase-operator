@@ -161,18 +161,20 @@ func (r *WebhookDestinationReconciler) Reconcile(ctx context.Context, req ctrl.R
 		if len(sdkFieldMappings) > 0 {
 			params.FieldMapping = sdkFieldMappings
 		}
+		// Purpose is sent on create only: it can't change afterwards, and the CRD refuses a change.
+		if dest.Spec.Purpose != "" {
+			purpose := hookbasesdk.DestinationPurpose(dest.Spec.Purpose)
+			params.Purpose = &purpose
+		}
 
 		apiDest, err := sdkClient.Destinations.Create(ctx, params)
 		if err != nil {
 			log.Error(err, "failed to create destination")
-			hookbasev1alpha1.SetCondition(&dest.Status.Conditions, hookbasev1alpha1.ConditionReady,
-				metav1.ConditionFalse, "CreateFailed", err.Error(), dest.Generation)
-			_ = r.Status().Update(ctx, &dest)
-			metrics.ReconcileTotal.WithLabelValues("WebhookDestination", "error").Inc()
-			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+			return r.apiFailure(ctx, &dest, "CreateFailed", "create", err)
 		}
 		dest.Status.DestinationID = apiDest.ID
 		dest.Status.HasSigningSecret = apiDest.HasSigningSecret
+		dest.Status.Purpose = destinationPurpose(apiDest)
 		log.Info("created destination", "destinationId", apiDest.ID)
 
 		// An http destination's signing secret is in the create response only. Keep it in the
@@ -213,25 +215,25 @@ func (r *WebhookDestinationReconciler) Reconcile(ctx context.Context, req ctrl.R
 				_ = r.Status().Update(ctx, &dest)
 				return ctrl.Result{Requeue: true}, nil
 			}
-			hookbasev1alpha1.SetCondition(&dest.Status.Conditions, hookbasev1alpha1.ConditionReady,
-				metav1.ConditionFalse, "UpdateFailed", err.Error(), dest.Generation)
-			_ = r.Status().Update(ctx, &dest)
-			metrics.ReconcileTotal.WithLabelValues("WebhookDestination", "error").Inc()
-			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+			log.Error(err, "failed to update destination", "destinationId", dest.Status.DestinationID)
+			return r.apiFailure(ctx, &dest, "UpdateFailed", "update", err)
 		}
 
 		// PATCH answers {success: true}, so an http destination is read back for hasSigningSecret
-		// (one GET per reconcile). Only http destinations sign, so the others skip it.
+		// and its purpose (one GET per reconcile). Only http destinations sign, and only they can
+		// be shadow destinations, so the others skip it.
 		if destType == destinationTypeHTTP {
 			got, err := sdkClient.Destinations.Get(ctx, dest.Status.DestinationID)
 			if err != nil {
 				log.Error(err, "failed to read destination back after update", "destinationId", dest.Status.DestinationID)
 			} else {
 				dest.Status.HasSigningSecret = got.HasSigningSecret
+				dest.Status.Purpose = destinationPurpose(got)
 				r.backfillOwnedSecret(ctx, sdkClient, &dest, got)
 			}
 		} else {
 			dest.Status.HasSigningSecret = false
+			dest.Status.Purpose = string(hookbasesdk.DestinationPurposeLive)
 		}
 	}
 
@@ -252,6 +254,27 @@ const (
 	destinationTypeHTTP   = "http"
 	destinationTypeBridge = "bridge"
 )
+
+// apiFailure reports a failed create or update on the Ready condition and requeues (see the
+// package-level apiFailure): a refusal such as 403 FEATURE_DISABLED or 400
+// SHADOW_DESTINATION_HTTP_ONLY isn't sent again before the requeue.
+func (r *WebhookDestinationReconciler) apiFailure(ctx context.Context, dest *hookbasev1alpha1.WebhookDestination, reason, action string, err error) (ctrl.Result, error) {
+	detail, wait := apiFailure(err)
+	hookbasev1alpha1.SetCondition(&dest.Status.Conditions, hookbasev1alpha1.ConditionReady,
+		metav1.ConditionFalse, reason, fmt.Sprintf("Failed to %s the destination: %s", action, detail), dest.Generation)
+	_ = r.Status().Update(ctx, dest)
+	metrics.ReconcileTotal.WithLabelValues("WebhookDestination", "error").Inc()
+	return ctrl.Result{RequeueAfter: wait}, nil
+}
+
+// destinationPurpose is the destination's purpose as Hookbase reports it. An API older than shadow
+// traffic sends none, which means live; an unknown purpose is kept as is.
+func destinationPurpose(apiDest *hookbasesdk.Destination) string {
+	if apiDest.Purpose == "" {
+		return string(hookbasesdk.DestinationPurposeLive)
+	}
+	return string(apiDest.Purpose)
+}
 
 // destinationType returns spec.type, or http when it is unset.
 func destinationType(spec *hookbasev1alpha1.WebhookDestinationSpec) string {

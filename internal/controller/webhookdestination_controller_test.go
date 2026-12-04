@@ -316,6 +316,9 @@ func TestDestinationQueueTypeConfigFromSecretAndNoSigningSecret(t *testing.T) {
 	if got.Status.HasSigningSecret {
 		t.Error("status.hasSigningSecret should be false")
 	}
+	if got.Status.Purpose != "live" {
+		t.Errorf("status.purpose = %q; only http destinations can be shadow destinations", got.Status.Purpose)
+	}
 	if len(h.api.find("GET", "/reveal-secret")) != 0 || len(h.api.find("GET", "/api/destinations/dst_1")) != 0 {
 		t.Error("a non-http destination needs no read-back or reveal")
 	}
@@ -392,5 +395,82 @@ func TestDestinationBridgeWithoutBridgeSpecFails(t *testing.T) {
 	}
 	if c := readyCondition(t, got.Status.Conditions); c.Status != metav1.ConditionFalse || c.Reason != "InvalidSpec" {
 		t.Fatalf("Ready = %s/%s", c.Status, c.Reason)
+	}
+}
+
+func TestDestinationPurposeSentOnCreateOnly(t *testing.T) {
+	h := newDestinationHarness(t,
+		apiDestination("http", map[string]interface{}{"hasSigningSecret": true, "signingSecret": "whsec_created", "purpose": "shadow"}),
+		httpDestination(hookbasev1alpha1.WebhookDestinationSpec{Purpose: "shadow", URL: "https://pr-42.preview.example.test/webhooks"}))
+	got := h.sync()
+
+	if v := h.api.find("POST", "/api/destinations")[0].Body["purpose"]; v != "shadow" {
+		t.Fatalf("create purpose = %v, want shadow", v)
+	}
+	if got.Status.Purpose != "shadow" {
+		t.Errorf("status.purpose after create = %q", got.Status.Purpose)
+	}
+
+	// Never on update: the API answers 409 PURPOSE_IMMUTABLE to a different one, and the CRD
+	// refuses a change anyway.
+	got = h.reconcile()
+	patch := h.api.find("PATCH", "/api/destinations/dst_1")[0].Body
+	if _, ok := patch["purpose"]; ok {
+		t.Fatalf("update must not send purpose: %v", patch)
+	}
+	if got.Status.Purpose != "shadow" {
+		t.Errorf("status.purpose after update = %q", got.Status.Purpose)
+	}
+}
+
+func TestDestinationPurposeUnsetIsNotSent(t *testing.T) {
+	h := newDestinationHarness(t,
+		apiDestination("http", map[string]interface{}{"hasSigningSecret": true, "signingSecret": "whsec_created"}),
+		httpDestination(hookbasev1alpha1.WebhookDestinationSpec{}))
+	got := h.sync()
+	if _, ok := h.api.find("POST", "/api/destinations")[0].Body["purpose"]; ok {
+		t.Fatal("create should not send purpose when unset")
+	}
+	// An API older than shadow traffic sends no purpose, which means live.
+	if got.Status.Purpose != "live" {
+		t.Errorf("status.purpose = %q, want live", got.Status.Purpose)
+	}
+}
+
+func TestDestinationStatusPurposeFromTheReadBack(t *testing.T) {
+	h := newDestinationHarness(t,
+		apiDestination("http", map[string]interface{}{"hasSigningSecret": true, "purpose": "canary"}),
+		existing(httpDestination(hookbasev1alpha1.WebhookDestinationSpec{})))
+	h.reveal = "whsec_revealed"
+	// A purpose the operator doesn't know is shown as is.
+	if got := h.reconcile(); got.Status.Purpose != "canary" {
+		t.Fatalf("status.purpose = %q, want canary", got.Status.Purpose)
+	}
+}
+
+func TestDestinationShadowRefusalIsReported(t *testing.T) {
+	h := newDestinationHarness(t, nil, httpDestination(hookbasev1alpha1.WebhookDestinationSpec{Purpose: "shadow"}))
+	h.api.handle = func(method, path string) (int, interface{}) {
+		return http.StatusForbidden, map[string]interface{}{
+			"error": "Shadow traffic is available on the Pro and Business plans.", "code": "FEATURE_DISABLED",
+		}
+	}
+	h.reconcile() // adds the finalizer
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: testDestinationName}}
+	res, err := h.rec.Reconcile(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.RequeueAfter != apiRejectedRequeue {
+		t.Fatalf("requeue = %v, want %v", res.RequeueAfter, apiRejectedRequeue)
+	}
+	first := h.reconcile()
+	ready := readyCondition(t, first.Status.Conditions)
+	if ready.Reason != "CreateFailed" || !strings.Contains(ready.Message, "FEATURE_DISABLED") ||
+		strings.Contains(ready.Message, "request_id") {
+		t.Fatalf("ready = %+v", ready)
+	}
+	if second := h.reconcile(); !reflect.DeepEqual(second.Status, first.Status) {
+		t.Fatalf("a repeated refusal changed status:\nfirst:  %+v\nsecond: %+v", first.Status, second.Status)
 	}
 }

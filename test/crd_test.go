@@ -16,7 +16,9 @@ import (
 // The CRDs in the chart are maintained by hand, and kind isn't run in unit tests, so the API
 // server never sees them here. These tests check that the WebhookSourceConnection CRD parses as a
 // CustomResourceDefinition, carries the CEL rules and validation the Go markers declare, and that
-// the WebhookSource CRD carries status.connection. They don't evaluate the CEL rules.
+// the WebhookSource CRD carries status.connection; and the same for the shadow-traffic and
+// header-auth fields of the WebhookDestination, WebhookRoute and WebhookSource CRDs. They don't
+// evaluate the CEL rules (the CI crds job does, on a real API server).
 
 // loadCRD reads a chart CRD template, dropping its Helm template lines.
 func loadCRD(t *testing.T, file string) *apiextensionsv1.CustomResourceDefinition {
@@ -227,5 +229,142 @@ func TestWebhookSourceConnectionDeepCopy(t *testing.T) {
 	srcCopy.Status.Connection.Status = "error"
 	if src.Status.Connection.Status != "active" {
 		t.Error("WebhookSource status.connection is shared with its copy")
+	}
+}
+
+func versionSchema(t *testing.T, file string) (apiextensionsv1.CustomResourceDefinitionVersion, apiextensionsv1.JSONSchemaProps) {
+	t.Helper()
+	crd := loadCRD(t, file)
+	if len(crd.Spec.Versions) != 1 || crd.Spec.Versions[0].Schema == nil {
+		t.Fatalf("%s: expected one version with a schema", file)
+	}
+	return crd.Spec.Versions[0], *crd.Spec.Versions[0].Schema.OpenAPIV3Schema
+}
+
+func enumValues(p apiextensionsv1.JSONSchemaProps) string {
+	var out []string
+	for _, e := range p.Enum {
+		out = append(out, strings.Trim(string(e.Raw), `"`))
+	}
+	return strings.Join(out, ",")
+}
+
+func printerColumns(v apiextensionsv1.CustomResourceDefinitionVersion) string {
+	var out []string
+	for _, c := range v.AdditionalPrinterColumns {
+		out = append(out, c.Name+"="+c.JSONPath)
+	}
+	return strings.Join(out, " ")
+}
+
+func TestWebhookDestinationCRDPurpose(t *testing.T) {
+	v, schema := versionSchema(t, "hookbase.io_webhookdestinations.yaml")
+	spec := schema.Properties["spec"]
+	purpose := spec.Properties["purpose"]
+	if purpose.Type != "string" || enumValues(purpose) != "live,shadow" || purpose.Default != nil {
+		t.Errorf("spec.purpose = %+v (enum %s)", purpose, enumValues(purpose))
+	}
+	want := map[string]string{
+		"(has(self.purpose) ? self.purpose : '') == (has(oldSelf.purpose) ? oldSelf.purpose : '')": "spec.purpose cannot be added, changed or removed after creation",
+	}
+	if got := rules(spec.XValidations); !reflect.DeepEqual(got, want) {
+		t.Errorf("spec rules = %v", got)
+	}
+	if schema.Properties["status"].Properties["purpose"].Type != "string" {
+		t.Error("status.purpose missing")
+	}
+	if !strings.Contains(printerColumns(v), "Purpose=.status.purpose") {
+		t.Errorf("printer columns = %s", printerColumns(v))
+	}
+}
+
+func TestWebhookRouteCRDSampleRate(t *testing.T) {
+	v, schema := versionSchema(t, "hookbase.io_webhookroutes.yaml")
+	rate := schema.Properties["spec"].Properties["sampleRate"]
+	if rate.Type != "string" || rate.Pattern != `^[01](\.[0-9]{1,4})?$` || rate.MaxLength == nil || *rate.MaxLength != 6 || rate.Default != nil {
+		t.Errorf("spec.sampleRate = %+v", rate)
+	}
+	if got := rules(rate.XValidations); !reflect.DeepEqual(got, map[string]string{
+		"double(self) >= 0.0001 && double(self) <= 1.0": "spec.sampleRate must be from 0.0001 to 1",
+	}) {
+		t.Errorf("spec.sampleRate rules = %v", got)
+	}
+	pattern := regexp.MustCompile(rate.Pattern)
+	for value, ok := range map[string]bool{"1": true, "0.25": true, "0.0001": true, "1.0000": true, "0.00001": false, ".5": false, "2": false, "0.5e1": false} {
+		if pattern.MatchString(value) != ok {
+			t.Errorf("pattern on %q = %v, want %v", value, !ok, ok)
+		}
+	}
+	status := schema.Properties["status"]
+	for _, f := range []string{"mode", "sampleRate"} {
+		if status.Properties[f].Type != "string" {
+			t.Errorf("status.%s missing", f)
+		}
+	}
+	if !strings.Contains(printerColumns(v), "Mode=.status.mode") {
+		t.Errorf("printer columns = %s", printerColumns(v))
+	}
+}
+
+func TestWebhookSourceCRDVerification(t *testing.T) {
+	v, schema := versionSchema(t, "hookbase.io_webhooksources.yaml")
+	spec := schema.Properties["spec"]
+	if method := spec.Properties["verificationMethod"]; method.Type != "string" || enumValues(method) != "signature,bearer,basic,header" || method.Default != nil {
+		t.Errorf("spec.verificationMethod = %+v", method)
+	}
+	header := spec.Properties["verificationHeader"]
+	if header.Type != "string" || header.MinLength == nil || *header.MinLength != 1 || header.MaxLength == nil || *header.MaxLength != 100 {
+		t.Errorf("spec.verificationHeader = %+v", header)
+	}
+	got := rules(spec.XValidations)
+	if got["has(self.verificationMethod) && self.verificationMethod == 'header' ? has(self.verificationHeader) : !has(self.verificationHeader)"] !=
+		"spec.verificationHeader is required for verificationMethod header, and only allowed for it" {
+		t.Errorf("spec rules = %v", got)
+	}
+	if len(got) != 2 {
+		t.Errorf("spec has %d rules, want 2 (catalogProvider, verificationHeader): %v", len(got), got)
+	}
+	status := schema.Properties["status"]
+	for _, f := range []string{"verificationMethod", "verificationHeader"} {
+		if status.Properties[f].Type != "string" {
+			t.Errorf("status.%s missing", f)
+		}
+	}
+	if !strings.Contains(printerColumns(v), "Verification=.status.verificationMethod") {
+		t.Errorf("printer columns = %s", printerColumns(v))
+	}
+}
+
+// TestCRDsMatchMarkers checks that every CEL rule a Go type declares in a kubebuilder marker is
+// in its hand-maintained CRD. The markers write an empty string as \"\" (gofmt would turn a doubled
+// single quote in a comment into a typographic quote), the CRDs as a pair of single quotes, and CEL
+// reads both the same.
+func TestCRDsMatchMarkers(t *testing.T) {
+	for _, tc := range []struct {
+		types, crd string
+		markers    int
+	}{
+		{"webhookdestination_types.go", "hookbase.io_webhookdestinations.yaml", 1},
+		{"webhookroute_types.go", "hookbase.io_webhookroutes.yaml", 1},
+		{"webhooksource_types.go", "hookbase.io_webhooksources.yaml", 2},
+	} {
+		src, err := os.ReadFile("../api/v1alpha1/" + tc.types)
+		if err != nil {
+			t.Fatal(err)
+		}
+		crd, err := os.ReadFile("../chart/templates/crds/" + tc.crd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		markers := regexp.MustCompile(`XValidation:rule="((?:[^"\\]|\\.)*)"`).FindAllStringSubmatch(string(src), -1)
+		if len(markers) != tc.markers {
+			t.Errorf("%s: expected %d XValidation markers, found %d", tc.types, tc.markers, len(markers))
+		}
+		for _, m := range markers {
+			rule := strings.ReplaceAll(m[1], `\"`, `'`)
+			if !strings.Contains(string(crd), rule) {
+				t.Errorf("%s is missing the rule %q", tc.crd, rule)
+			}
+		}
 	}
 }

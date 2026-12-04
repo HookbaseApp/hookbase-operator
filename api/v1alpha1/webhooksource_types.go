@@ -12,6 +12,7 @@ type IngestMethod string
 // Field names follow the Hookbase API's source schema (POST/PATCH /api/sources), which rejects
 // unknown keys with a 400.
 // +kubebuilder:validation:XValidation:rule="(has(self.catalogProvider) ? self.catalogProvider : \"\") == (has(oldSelf.catalogProvider) ? oldSelf.catalogProvider : \"\")",message="spec.catalogProvider cannot be added, changed or removed after creation"
+// +kubebuilder:validation:XValidation:rule="has(self.verificationMethod) && self.verificationMethod == 'header' ? has(self.verificationHeader) : !has(self.verificationHeader)",message="spec.verificationHeader is required for verificationMethod header, and only allowed for it"
 type WebhookSourceSpec struct {
 	// Name of the source in Hookbase.
 	// +kubebuilder:validation:MinLength=1
@@ -67,6 +68,31 @@ type WebhookSourceSpec struct {
 	// Deprecated: use rejectInvalidSignatures. Honoured only when rejectInvalidSignatures is unset.
 	// +optional
 	VerifySignature *bool `json:"verifySignature,omitempty"`
+
+	// VerificationMethod is how ingest checks the source's requests: "signature" (the provider's
+	// signature scheme, the API's default) or a static credential the sender puts in a header:
+	// "bearer" (Authorization: Bearer <credential>), "basic" (Authorization: Basic, the credential
+	// being "username:password" or its base64) or "header" (the header verificationHeader names
+	// carries the credential). With bearer, basic or header, the signing secret is that credential:
+	// the value of signingSecretRef, or, without one, a credential Hookbase generates and the
+	// operator stores like a generated signing secret. rejectInvalidSignatures then defaults to
+	// true. Sent only when set; unset leaves the source's current method. Changing it on an existing
+	// source needs the new credential in the same update (except between bearer and header, which
+	// share a token), so the operator sends signingSecretRef again when the method changes; without
+	// signingSecretRef Hookbase refuses such a change. Providers verified with a key they publish
+	// (wise, aws-sns) can't use bearer, basic or header.
+	// +kubebuilder:validation:Enum=signature;bearer;basic;header
+	// +optional
+	VerificationMethod string `json:"verificationMethod,omitempty"`
+
+	// VerificationHeader is the header a verificationMethod "header" source reads its credential
+	// from, e.g. "X-Webhook-Token". Required with verificationMethod header and not allowed with any
+	// other method. Hookbase stores it lowercase and refuses some names (headers it uses itself, for
+	// example), reported on the Ready condition.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=100
+	// +optional
+	VerificationHeader string `json:"verificationHeader,omitempty"`
 
 	// RateLimitPerMinute sets the per-minute rate limit for this source.
 	// +kubebuilder:validation:Minimum=1
@@ -154,6 +180,16 @@ type WebhookSourceStatus struct {
 	// +optional
 	AwaitingSigningSecret bool `json:"awaitingSigningSecret,omitempty"`
 
+	// VerificationMethod is how Hookbase checks the source's requests, as it last reported:
+	// signature, bearer, basic or header.
+	// +optional
+	VerificationMethod string `json:"verificationMethod,omitempty"`
+
+	// VerificationHeader is the header a header-auth source reads its credential from, lowercase, as
+	// Hookbase last reported; empty for every other method.
+	// +optional
+	VerificationHeader string `json:"verificationHeader,omitempty"`
+
 	// SigningSecretRefVersion is the resourceVersion of the signingSecretRef Secret last sent to
 	// the API, used to resend the secret only when it changes.
 	// +optional
@@ -183,6 +219,7 @@ type WebhookSourceStatus struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Source ID",type=string,JSONPath=`.status.sourceId`
 // +kubebuilder:printcolumn:name="Provider",type=string,JSONPath=`.spec.provider`
+// +kubebuilder:printcolumn:name="Verification",type=string,JSONPath=`.status.verificationMethod`
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 

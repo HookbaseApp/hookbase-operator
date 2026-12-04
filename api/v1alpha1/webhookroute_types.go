@@ -97,6 +97,20 @@ type WebhookRouteSpec struct {
 	// +optional
 	HoldOnCircuitOpen *bool `json:"holdOnCircuitOpen,omitempty"`
 
+	// SampleRate is the share of matching events a shadow route copies: a decimal string from
+	// "0.0001" (one in 10,000) to "1" (every event), with at most four decimal places, e.g. "0.25".
+	// A string rather than a number, as Kubernetes API conventions avoid floats. Only a route whose
+	// destination is a shadow destination (spec.purpose shadow) takes one; Hookbase refuses it on a
+	// live route (SAMPLE_RATE_NOT_ALLOWED, reported on the Ready condition). Sent only when set: a
+	// shadow route created without it copies every matching event, and removing it from the manifest
+	// leaves the route's current rate in place, since the API has no way to reset it. Set "1" to
+	// copy every event again. status.sampleRate shows the rate Hookbase has.
+	// +kubebuilder:validation:MaxLength=6
+	// +kubebuilder:validation:Pattern=`^[01](\.[0-9]{1,4})?$`
+	// +kubebuilder:validation:XValidation:rule="double(self) >= 0.0001 && double(self) <= 1.0",message="spec.sampleRate must be from 0.0001 to 1"
+	// +optional
+	SampleRate string `json:"sampleRate,omitempty"`
+
 	// CircuitBreaker configures the circuit breaker for this route.
 	// +optional
 	CircuitBreaker *CircuitBreakerConfig `json:"circuitBreaker,omitempty"`
@@ -129,6 +143,16 @@ type WebhookRouteStatus struct {
 	// CircuitState is the current circuit breaker state.
 	CircuitState string `json:"circuitState,omitempty"`
 
+	// Mode is the route's mode as Hookbase reports it: shadow when its destination is a shadow
+	// destination, live otherwise. It is the destination's purpose, so a route can't change it.
+	// +optional
+	Mode string `json:"mode,omitempty"`
+
+	// SampleRate is the shadow route's sample rate as Hookbase reports it ("1" when none was set);
+	// empty on a live route.
+	// +optional
+	SampleRate string `json:"sampleRate,omitempty"`
+
 	// ObservedGeneration is the last generation reconciled.
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
@@ -144,6 +168,7 @@ type WebhookRouteStatus struct {
 // +kubebuilder:printcolumn:name="Route ID",type=string,JSONPath=`.status.routeId`
 // +kubebuilder:printcolumn:name="Source",type=string,JSONPath=`.spec.sourceRef`
 // +kubebuilder:printcolumn:name="Destination",type=string,JSONPath=`.spec.destinationRef`
+// +kubebuilder:printcolumn:name="Mode",type=string,JSONPath=`.status.mode`
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 

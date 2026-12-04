@@ -1,0 +1,14 @@
+apiVersion: hookbase.io/v1alpha1
+kind: WebhookRoute
+metadata:
+  name: github-to-preview
+spec:
+  name: GitHub to PR preview (5%)
+  sourceRef: github-webhooks
+  # A route to a shadow destination is a shadow route (status.mode shows it). It can't later
+  # move to a live destination, and it takes no failoverDestinationRefs.
+  destinationRef: preview-shadow
+  # One matching event in twenty gets a copy. A decimal string from "0.0001" to "1", four decimal
+  # places at most; omit it to copy every matching event. Removing it later leaves the route's
+  # current rate in place: set "1" instead to copy every event again. Live routes take no rate.
+  sampleRate: "0.05"

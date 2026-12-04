@@ -30,6 +30,9 @@ spec:
         - name: Provider
           type: string
           jsonPath: .spec.provider
+        - name: Verification
+          type: string
+          jsonPath: .status.verificationMethod
         - name: Ready
           type: string
           jsonPath: .status.conditions[?(@.type=="Ready")].status
@@ -52,6 +55,8 @@ spec:
               x-kubernetes-validations:
                 - rule: "(has(self.catalogProvider) ? self.catalogProvider : '') == (has(oldSelf.catalogProvider) ? oldSelf.catalogProvider : '')"
                   message: spec.catalogProvider cannot be added, changed or removed after creation
+                - rule: "has(self.verificationMethod) && self.verificationMethod == 'header' ? has(self.verificationHeader) : !has(self.verificationHeader)"
+                  message: spec.verificationHeader is required for verificationMethod header, and only allowed for it
               properties:
                 name:
                   type: string
@@ -90,6 +95,15 @@ spec:
                 verifySignature:
                   type: boolean
                   description: "Deprecated: use rejectInvalidSignatures. Honoured only when rejectInvalidSignatures is unset."
+                verificationMethod:
+                  type: string
+                  enum: [signature, bearer, basic, header]
+                  description: "How ingest checks requests: signature (the provider's scheme, the default) or a static credential in a header (bearer, basic or header). With bearer, basic or header the signing secret (signingSecretRef, or one Hookbase generates) is that credential. Sent only when set."
+                verificationHeader:
+                  type: string
+                  minLength: 1
+                  maxLength: 100
+                  description: "The header a verificationMethod header source reads its credential from, e.g. X-Webhook-Token. Required with verificationMethod header, and only allowed with it."
                 rateLimitPerMinute:
                   type: integer
                   minimum: 1
@@ -141,6 +155,10 @@ spec:
                   type: boolean
                 awaitingSigningSecret:
                   type: boolean
+                verificationMethod:
+                  type: string
+                verificationHeader:
+                  type: string
                 signingSecretRefVersion:
                   type: string
                 verifyTokenRefVersion:

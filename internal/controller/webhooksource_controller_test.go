@@ -115,6 +115,21 @@ func connectedSettingChanges(body, source map[string]interface{}) []string {
 	if v, ok := body["dedupCustomHeader"]; ok && v != nil && v != "" {
 		locked = append(locked, "dedupCustomHeader")
 	}
+	// The method is compared with signature and unknown values alike read as signature; any
+	// verificationHeader is refused, even the source's own.
+	headerAuth := func(v interface{}) interface{} {
+		switch v {
+		case "bearer", "basic", "header":
+			return v
+		}
+		return nil
+	}
+	if v, ok := body["verificationMethod"]; ok && headerAuth(v) != headerAuth(source["verificationMethod"]) {
+		locked = append(locked, "verificationMethod")
+	}
+	if v, ok := body["verificationHeader"]; ok && v != nil && v != "" {
+		locked = append(locked, "verificationHeader")
+	}
 	return locked
 }
 

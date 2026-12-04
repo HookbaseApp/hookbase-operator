@@ -3,7 +3,7 @@ module github.com/hookbase/hookbase-operator
 go 1.23
 
 require (
-	github.com/HookbaseApp/hookbase-go v1.15.1-0.20261204052538-65e4b3d7113a
+	github.com/HookbaseApp/hookbase-go v1.16.0
 	github.com/go-logr/logr v1.4.2
 	github.com/prometheus/client_golang v1.20.5
 	k8s.io/api v0.31.0

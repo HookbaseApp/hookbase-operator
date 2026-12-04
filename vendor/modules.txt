@@ -1,4 +1,4 @@
-# github.com/HookbaseApp/hookbase-go v1.15.1-0.20261204052538-65e4b3d7113a
+# github.com/HookbaseApp/hookbase-go v1.16.0
 ## explicit; go 1.21
 github.com/HookbaseApp/hookbase-go
 # github.com/beorn7/perks v1.0.1

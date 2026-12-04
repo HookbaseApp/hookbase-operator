@@ -23,6 +23,7 @@ spec:
         - {name: Route ID, type: string, jsonPath: .status.routeId}
         - {name: Source, type: string, jsonPath: .spec.sourceRef}
         - {name: Destination, type: string, jsonPath: .spec.destinationRef}
+        - {name: Mode, type: string, jsonPath: .status.mode}
         - {name: Ready, type: string, jsonPath: ".status.conditions[?(@.type==\"Ready\")].status"}
         - {name: Age, type: date, jsonPath: .metadata.creationTimestamp}
       schema:
@@ -56,6 +57,14 @@ spec:
                 isActive: {type: boolean, default: true}
                 failoverDestinationRefs: {type: array, items: {type: string}}
                 holdOnCircuitOpen: {type: boolean}
+                sampleRate:
+                  type: string
+                  maxLength: 6
+                  pattern: '^[01](\.[0-9]{1,4})?$'
+                  description: "Share of matching events a shadow route copies, a decimal string from \"0.0001\" to \"1\" with at most four decimal places. Only for a route to a shadow destination. Sent only when set: removing it leaves the route's current rate in place (set \"1\" to copy every event)."
+                  x-kubernetes-validations:
+                    - rule: "double(self) >= 0.0001 && double(self) <= 1.0"
+                      message: spec.sampleRate must be from 0.0001 to 1
                 circuitBreaker:
                   type: object
                   properties:
@@ -80,6 +89,8 @@ spec:
                 resolvedTransformId: {type: string}
                 resolvedSchemaId: {type: string}
                 circuitState: {type: string}
+                mode: {type: string}
+                sampleRate: {type: string}
                 observedGeneration: {type: integer, format: int64}
                 lastSyncTime: {type: string, format: date-time}
                 conditions: {type: array, items: {type: object, properties: {type: {type: string}, status: {type: string}, reason: {type: string}, message: {type: string}, lastTransitionTime: {type: string, format: date-time}, observedGeneration: {type: integer, format: int64}}}}

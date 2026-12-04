@@ -84,6 +84,7 @@ type BridgeSpec struct {
 }
 
 // WebhookDestinationSpec defines the desired state of a webhook destination.
+// +kubebuilder:validation:XValidation:rule="(has(self.purpose) ? self.purpose : \"\") == (has(oldSelf.purpose) ? oldSelf.purpose : \"\")",message="spec.purpose cannot be added, changed or removed after creation"
 type WebhookDestinationSpec struct {
 	// Name of the destination in Hookbase.
 	Name string `json:"name"`
@@ -105,6 +106,18 @@ type WebhookDestinationSpec struct {
 	// +kubebuilder:validation:Enum=http;sqs;eventbridge;servicebus;pubsub;oci_queue;s3;r2;gcs;azure_blob;bridge
 	// +optional
 	Type string `json:"type,omitempty"`
+
+	// Purpose is "shadow" for a shadow destination, which gets sampled copies of production events
+	// with personal data replaced by realistic fakes, sent once each, and never a production
+	// delivery: point one at a tunnel or a preview deployment. "live", or unset, makes a destination
+	// that gets deliveries. Sent on create only; it cannot be added, changed or removed afterwards
+	// (delete and recreate the resource instead). A shadow destination must be type http without
+	// useStaticIp, and its URL an external host or one of the organization's own tunnel URLs
+	// (…/t/<subdomain>…); Pro and Business plans only. Hookbase checks these and the Ready
+	// condition reports a refusal. Every route to a shadow destination is a shadow route.
+	// +kubebuilder:validation:Enum=live;shadow
+	// +optional
+	Purpose string `json:"purpose,omitempty"`
 
 	// URL is the endpoint to deliver webhooks to. Required for HTTP destinations; leave it empty
 	// for every other type.
@@ -203,6 +216,10 @@ type WebhookDestinationStatus struct {
 	// +optional
 	HasSigningSecret bool `json:"hasSigningSecret,omitempty"`
 
+	// Purpose is the destination's purpose as Hookbase reports it: live or shadow.
+	// +optional
+	Purpose string `json:"purpose,omitempty"`
+
 	// ObservedGeneration is the last generation reconciled.
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
@@ -218,6 +235,7 @@ type WebhookDestinationStatus struct {
 // +kubebuilder:printcolumn:name="Destination ID",type=string,JSONPath=`.status.destinationId`
 // +kubebuilder:printcolumn:name="Type",type=string,JSONPath=`.spec.type`
 // +kubebuilder:printcolumn:name="URL",type=string,JSONPath=`.spec.url`
+// +kubebuilder:printcolumn:name="Purpose",type=string,JSONPath=`.status.purpose`
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 

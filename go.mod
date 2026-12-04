@@ -3,7 +3,7 @@ module github.com/hookbase/hookbase-operator
 go 1.23
 
 require (
-	github.com/HookbaseApp/hookbase-go v1.15.0
+	github.com/HookbaseApp/hookbase-go v1.16.0
 	github.com/go-logr/logr v1.4.2
 	github.com/prometheus/client_golang v1.20.5
 	k8s.io/api v0.31.0
@@ -69,3 +69,7 @@ require (
 	sigs.k8s.io/json v0.0.0-20221116044647-bc3834ca7abd // indirect
 	sigs.k8s.io/structured-merge-diff/v4 v4.4.1 // indirect
 )
+
+// The SDK round 2026-12 commit (hookbase-go v1.16.0, not yet tagged). Swap for the v1.16.0 tag
+// before merging.
+replace github.com/HookbaseApp/hookbase-go => ../sdk/go-sdk

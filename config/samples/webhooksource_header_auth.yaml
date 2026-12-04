@@ -1,0 +1,20 @@
+apiVersion: hookbase.io/v1alpha1
+kind: WebhookSource
+metadata:
+  name: internal-events
+spec:
+  name: Internal events
+  slug: internal-events
+  provider: generic
+  # The sender proves who it is with a static credential in a header instead of a signature.
+  # bearer and basic read the Authorization header; header reads the one verificationHeader names
+  # (required with header, and only allowed with it).
+  verificationMethod: header
+  verificationHeader: X-Webhook-Token
+  # The credential is the source's signing secret: this Secret's value (16 to 1024 visible ASCII
+  # characters). Omit signingSecretRef to have Hookbase generate one, stored in the operator-owned
+  # Secret "<metadata.name>-signing-secret" under key "signingSecret". Header auth rejects requests
+  # without the credential unless rejectInvalidSignatures is set to false.
+  signingSecretRef:
+    name: internal-events-token
+    key: token

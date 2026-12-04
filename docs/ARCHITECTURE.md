@@ -94,6 +94,9 @@ Optional validating and defaulting webhooks:
 - **Slug immutability** — prevents changing `.spec.slug` after creation
 - **catalogProvider immutability** — prevents adding, changing or removing a source's `.spec.catalogProvider` after creation (the CRD enforces this too, with a CEL rule)
 - **Destination types** — requires `url` for http, `configSecretRef` for queue and storage types, and a valid `bridge` (no url, headers, authType or useStaticIp) for bridge
+- **Shadow destinations** — prevents changing a destination's `.spec.purpose` after creation (the CRD enforces this too, with a CEL rule), and requires a shadow destination to be type http without `useStaticIp`
+- **Route sample rate** — requires `.spec.sampleRate` to be a decimal from 0.0001 to 1 with at most four places (the CRD has the same pattern and CEL rule)
+- **Source verification** — requires `.spec.verificationHeader` with `verificationMethod: header`, and refuses it with any other method (the CRD enforces this too, with a CEL rule)
 - **CIDR validation** — validates IP allowlist/denylist entries
 - **Mutual exclusion** — prevents setting both `filterRef` and `filterConditions` on routes
 - **Defaults** — sets `provider=generic`, `method=POST`, `filterLogic=AND`
@@ -150,7 +153,8 @@ Every controller follows the same pattern:
 5. Create or Update
    └─ status.resourceId == "" → SDK Create, store ID in status
    └─ status.resourceId != "" → SDK Update
-   └─ FAIL? → set Ready=False, requeue in 30s
+   └─ FAIL? → set Ready=False, requeue in 30s (5 minutes when the API refused the request:
+      400, 403, 409, 422; a 429's Retry-After)
 
 6. Set conditions
    └─ Ready=True, Synced=True
@@ -160,8 +164,11 @@ Every controller follows the same pattern:
 ```
 
 **Special behaviors:**
-- **WebhookRoute**: Resolves `sourceRef` and `destinationRef` to their API IDs by reading sibling CRDs. If any ref isn't Ready, requeues instead of failing.
-- **WebhookSource, connected**: The source is read before it is updated. While it is connected to its provider, Hookbase answers 409 `SOURCE_CONNECTED` to a change to its signing secret, provider or duplicate detection, so those settings are left out of the update (`omitConnectedSettings`) and listed on the `Connected` condition; the rest of the spec is still applied. The same read fills status, which therefore trails an update by one reconcile.
+- **WebhookRoute**: Resolves `sourceRef` and `destinationRef` to their API IDs by reading sibling CRDs. If any ref isn't Ready, requeues instead of failing. `spec.sampleRate` (a decimal string) is sent only when set. The route's mode and sample rate come from the create response, and after an update from a GET (`PATCH /api/routes/:id` answers only `{success:true}`). A 409 `ROUTE_PURPOSE_CONFLICT` and a 400 `SAMPLE_RATE_NOT_ALLOWED` get their own `Ready` reasons and messages saying what to change.
+- **Stable failure messages**: The WebhookSource, WebhookDestination and WebhookRoute controllers reconcile on every change to their resource, status included. An API error's text carries the request ID, which differs on every call, so a condition message built from it would change the status each time and retry at once, skipping the requeue's pause. The message leaves the request ID out (`apiFailure` in `internal/controller/api_errors.go`); logs keep it. An unchanged status write is then a no-op that fires no watch event.
+- **WebhookDestination, purpose**: `spec.purpose` is sent on create only; `status.purpose` comes from the create response and, for http destinations, the GET each update makes (an empty purpose from Hookbase means live).
+- **WebhookSource, verification**: `verificationMethod` is sent when set. `verificationHeader` is sent only when it differs from the source's (compared without regard to case, since Hookbase stores it lowercase), and cleared with an explicit null when the spec moves to another method while the source still has one. A method change resends the `signingSecretRef` value, since Hookbase needs the new credential in the same update; a generated credential is stored like a generated signing secret.
+- **WebhookSource, connected**: The source is read before it is updated. While it is connected to its provider, Hookbase answers 409 `SOURCE_CONNECTED` to a change to its signing secret, provider or duplicate detection, so those settings (and a changed `verificationMethod` or any `verificationHeader`) are left out of the update (`omitConnectedSettings`) and listed on the `Connected` condition; the rest of the spec is still applied. The same read fills status, which therefore trails an update by one reconcile.
 - **WebhookSourceConnection**: Resolves `sourceRef` like a route and uses the source's API key. It always reads the connection first: an existing one with the same provider is adopted, otherwise it connects with one PUT. A PUT whose outcome is unknown (5xx such as 503 `CONNECT_OUTCOME_UNKNOWN`, a timeout, a dropped connection) is never resent blind; the connection is read back instead. The provider key is read from its Secret at reconcile time, sent again only when the Secret's resourceVersion changes (and the connection's hint doesn't already match it), and kept out of logs, events, conditions and status: messages from the API pass through a redactor first. SDK calls run with no SDK retries, so a 429 requeues after its `Retry-After` instead of sleeping in a worker. The finalizer disconnects; the resource is owned (non-controller reference) by its WebhookSource.
 - **WebhookSource / WebhookDestination**: Store the signing secret Hookbase generates in an operator-owned Secret `<metadata.name>-signing-secret` (key `signingSecret`) with an owner reference, so it is deleted with the resource. If it is missing (an older operator, or deleted by hand), it is copied in once through the API's reveal-secret endpoint. A Secret of that name the resource does not control is never written.
 - **Clearing**: The SDK omits empty lists, so a list removed from the manifest (a route's `failoverDestinationRefs`; a source's `ipAllowlist`, `ipDenylist`, `allowedMethods`) is sent as an explicit null on update to clear it in Hookbase.
@@ -326,7 +333,7 @@ operator/                          # 7,400 lines of Go
 
 ```bash
 # The chart is not published to a Helm repo; install it from a release tag
-git clone --branch v0.6.0 https://github.com/HookbaseApp/hookbase-operator.git
+git clone --branch v0.7.0 https://github.com/HookbaseApp/hookbase-operator.git
 cd hookbase-operator
 
 # Install with bootstrap API key

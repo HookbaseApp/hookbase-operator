@@ -58,6 +58,15 @@ type Route struct {
 	// them zero.
 	HeldCount       int  `json:"heldCount"`
 	HeldCountCapped bool `json:"heldCountCapped"`
+	// Mode is the purpose of the route's destination, and so read-only: DestinationPurposeShadow
+	// for a shadow route, which sends sampled, scrubbed copies (see ListShadowDeliveries) instead of
+	// deliveries, DestinationPurposeLive otherwise. Empty from an API older than shadow traffic,
+	// which means live. A route can't move between a live and a shadow destination (409
+	// ROUTE_PURPOSE_CONFLICT).
+	Mode DestinationPurpose `json:"mode,omitempty"`
+	// SampleRate is a shadow route's share of matching events copied, from 0.0001 to 1 (1 when it
+	// was created without one); nil on a live route.
+	SampleRate *float64 `json:"sampleRate"`
 }
 
 // UnmarshalJSON keeps expectedResponse as JSON text whether the API sends an object or a string.
@@ -132,6 +141,13 @@ type CreateRouteParams struct {
 	// recovers. False dead-letters a delivery as soon as it meets the open circuit. Nil uses the
 	// API's default, true.
 	HoldOnCircuitOpen *bool `json:"holdOnCircuitOpen,omitempty"`
+	// SampleRate is the share of matching events a shadow route copies, from 0.0001 to 1, kept in
+	// steps of 0.0001 (the API rounds to the nearest). Nil is not sent, and a shadow route then
+	// copies every matching event. Only a route to a shadow destination takes one: on a live route
+	// it is a 400 with Code SAMPLE_RATE_NOT_ALLOWED, and out of range a 400 SAMPLE_RATE_INVALID. A
+	// shadow route can't have failover destinations (400 SHADOW_ROUTE_FAILOVER), and creating one
+	// needs a Pro or Business plan (403 FEATURE_DISABLED).
+	SampleRate *float64 `json:"sampleRate,omitempty"`
 }
 
 // MarshalJSON sends ExpectedResponse as the JSON document it holds.
@@ -188,6 +204,11 @@ type UpdateRouteParams struct {
 	// leaves deliveries already held to be released, and they are dead-lettered on their next
 	// attempt if the circuit is still open.
 	HoldOnCircuitOpen *bool `json:"holdOnCircuitOpen,omitempty"`
+	// SampleRate changes a shadow route's share of matching events copied, from 0.0001 to 1. Nil
+	// is not sent and leaves the rate unchanged; there is no way to clear it. On a live route it is
+	// a 400 with Code SAMPLE_RATE_NOT_ALLOWED. Changing DestinationID can't turn a live route into
+	// a shadow one or back (409 ROUTE_PURPOSE_CONFLICT).
+	SampleRate *float64 `json:"sampleRate,omitempty"`
 
 	// Clear names settings to remove: nil and empty fields above mean "leave alone", so they cannot
 	// also mean "remove". Naming a field here sends a null for it, e.g. RouteFailoverDestinationIDs
@@ -399,7 +420,8 @@ func (r *RoutesResource) Export(ctx context.Context, ids []string, opts ...Reque
 	return resp, nil
 }
 
-// ImportRoutesParams are the parameters for importing routes.
+// ImportRoutesParams are the parameters for importing routes. Each route is a map in the export's
+// shape; a route to a shadow destination may carry "sampleRate" (a number from 0.0001 to 1).
 type ImportRoutesParams struct {
 	Routes []map[string]interface{} `json:"routes"`
 	// ConflictStrategy is what to do with an item whose name already exists: skip, rename or
@@ -446,4 +468,104 @@ func (r *RoutesResource) ResetCircuit(ctx context.Context, routeID string, opts 
 // UpdateCircuitConfig updates the circuit breaker configuration for a route.
 func (r *RoutesResource) UpdateCircuitConfig(ctx context.Context, routeID string, config *CircuitBreakerConfig, opts ...RequestOption) error {
 	return r.t.do(ctx, "PATCH", "/api/routes/"+url.PathEscape(routeID)+"/circuit-config", nil, config, nil, opts...)
+}
+
+// ShadowDeliveryStatus is what became of a shadow route's copy. It is an open string type: a
+// status the API adds later decodes as is.
+type ShadowDeliveryStatus string
+
+const (
+	// ShadowDeliverySending: the copy is being prepared or sent.
+	ShadowDeliverySending ShadowDeliveryStatus = "sending"
+	// ShadowDeliveryDelivered: the receiver answered 2xx.
+	ShadowDeliveryDelivered ShadowDeliveryStatus = "delivered"
+	// ShadowDeliveryFailed: the copy was sent and failed; Reason says how.
+	ShadowDeliveryFailed ShadowDeliveryStatus = "failed"
+	// ShadowDeliverySkipped: the copy was not sent; Reason says why.
+	ShadowDeliverySkipped ShadowDeliveryStatus = "skipped"
+	// ShadowDeliveryUnknown: still sending an hour after it was claimed, with no recorded
+	// outcome. It may or may not have been sent, and is never resent.
+	ShadowDeliveryUnknown ShadowDeliveryStatus = "unknown"
+)
+
+// ShadowDelivery is one sampled copy a shadow route made of an event (Routes.ListShadowDeliveries).
+// Copies never create deliveries, so this log is their only record. The copy's webhook-id and
+// X-Delivery-ID are "shd_" followed by ID.
+//
+// Error and ResponseExcerpt are written by the receiving server or the route's transform: treat
+// them as untrusted data, and don't log them where their text could be taken for your own.
+type ShadowDelivery struct {
+	ID      string `json:"id"`
+	EventID string `json:"eventId"`
+	RouteID string `json:"routeId"`
+	// DestinationID is the route's destination when the copy was made.
+	DestinationID string               `json:"destinationId"`
+	Status        ShadowDeliveryStatus `json:"status"`
+	// Reason says why a copy was skipped or failed; nil for one delivered or still sending. An
+	// open set: skipped as expired (its event was over 15 minutes old by its turn), paused (the
+	// route had a network error, timeout or 502-504 in the last 60 seconds), route_unavailable,
+	// inactive, source_mismatch, url_refused, tunnel_unavailable, scrubber_unavailable,
+	// payload_unavailable, undecryptable, too_large, redaction_failed, non_json or
+	// transform_unavailable; failed as transform_failed, destination_config, timeout,
+	// network_error or http_status (StatusCode outside 200-299).
+	Reason *string `json:"reason"`
+	// StatusCode is the receiver's HTTP status; nil when no response came back.
+	StatusCode *int `json:"statusCode"`
+	LatencyMs  *int `json:"latencyMs"`
+	// Error describes the failure; nil when there was none.
+	Error *string `json:"error"`
+	// ResponseExcerpt is up to 2 KB of the receiver's response body.
+	ResponseExcerpt *string `json:"responseExcerpt"`
+	// ScrubbedValues is how many values in the copy were replaced with fakes.
+	ScrubbedValues *int    `json:"scrubbedValues"`
+	CreatedAt      string  `json:"createdAt"`
+	CompletedAt    *string `json:"completedAt"`
+}
+
+// ListShadowDeliveriesParams are the parameters for Routes.ListShadowDeliveries.
+type ListShadowDeliveriesParams struct {
+	// Limit is the page size, 1 to 100 (the API clamps it). Defaults to 50.
+	Limit *int `json:"limit,omitempty"`
+	// Cursor is the previous page's NextCursor, passed back unchanged; nil or empty for the first
+	// page. A cursor the API didn't issue is a 400 with Code INVALID_CURSOR.
+	Cursor *string `json:"cursor,omitempty"`
+}
+
+func (p *ListShadowDeliveriesParams) toQuery() url.Values {
+	if p == nil {
+		return nil
+	}
+	q := url.Values{}
+	if p.Limit != nil {
+		q.Set("limit", itoa(*p.Limit))
+	}
+	if p.Cursor != nil && *p.Cursor != "" {
+		q.Set("cursor", *p.Cursor)
+	}
+	return q
+}
+
+// ListShadowDeliveries returns one page of a shadow route's copy log, newest first: one entry per
+// event that was in the route's sample and passed its filter and schema. A live route's log is
+// empty. Pass the returned NextCursor back as ListShadowDeliveriesParams.Cursor for the next page,
+// until HasMore is false. An unknown route is a *NotFoundError.
+func (r *RoutesResource) ListShadowDeliveries(ctx context.Context, routeID string, params *ListShadowDeliveriesParams, opts ...RequestOption) (*CursorResponse[ShadowDelivery], error) {
+	var resp struct {
+		ShadowDeliveries []ShadowDelivery `json:"shadowDeliveries"`
+		NextCursor       *string          `json:"nextCursor"`
+	}
+	if err := r.t.do(ctx, "GET", "/api/routes/"+url.PathEscape(routeID)+"/shadow-deliveries", params.toQuery(), nil, &resp, opts...); err != nil {
+		return nil, err
+	}
+	if resp.ShadowDeliveries == nil {
+		resp.ShadowDeliveries = []ShadowDelivery{}
+	}
+	if resp.NextCursor != nil && *resp.NextCursor == "" {
+		resp.NextCursor = nil
+	}
+	return &CursorResponse[ShadowDelivery]{
+		Data:       resp.ShadowDeliveries,
+		HasMore:    resp.NextCursor != nil,
+		NextCursor: resp.NextCursor,
+	}, nil
 }

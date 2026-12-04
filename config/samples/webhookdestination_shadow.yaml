@@ -1,0 +1,14 @@
+apiVersion: hookbase.io/v1alpha1
+kind: WebhookDestination
+metadata:
+  name: preview-shadow
+spec:
+  name: Stripe handler (PR preview)
+  slug: stripe-shadow-preview
+  # A shadow destination gets sampled copies of production events, with personal data replaced by
+  # realistic fakes, sent once each with no retries. It never gets a production delivery, so live
+  # routes carry on as before. Point it at a preview deployment or at one of your tunnel URLs
+  # (https://api.hookbase.app/t/<subdomain>/...). It must be an http destination without
+  # useStaticIp, and purpose can't change after creation. Pro and Business plans only.
+  purpose: shadow
+  url: "https://pr-42.preview.example.com/webhooks/stripe"

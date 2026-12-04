@@ -120,3 +120,85 @@ func TestSourceCatalogProviderImmutable(t *testing.T) {
 		t.Errorf("create with catalogProvider should be allowed: %v", resp.Result)
 	}
 }
+
+func TestDestinationPurpose(t *testing.T) {
+	dest := func(purpose, destType string, staticIP *bool) *hookbasev1alpha1.WebhookDestination {
+		spec := hookbasev1alpha1.WebhookDestinationSpec{Name: "d", Purpose: purpose, Type: destType, UseStaticIP: staticIP}
+		switch destType {
+		case "", "http":
+			spec.URL = "https://preview.example.test/webhooks"
+		default:
+			spec.ConfigSecretRef = &hookbasev1alpha1.SecretKeyRef{Name: "cfg"}
+		}
+		return &hookbasev1alpha1.WebhookDestination{Spec: spec}
+	}
+	yes, no := true, false
+	for _, tc := range []struct {
+		name     string
+		obj, old *hookbasev1alpha1.WebhookDestination
+		allowed  bool
+	}{
+		{"create shadow", dest("shadow", "", nil), nil, true},
+		{"create shadow http", dest("shadow", "http", &no), nil, true},
+		{"create live", dest("live", "", nil), nil, true},
+		{"create shadow sqs", dest("shadow", "sqs", nil), nil, false},
+		{"create shadow with static IP", dest("shadow", "", &yes), nil, false},
+		{"create live sqs", dest("live", "sqs", nil), nil, true},
+		{"update unchanged", dest("shadow", "", nil), dest("shadow", "", nil), true},
+		{"update unset both", dest("", "", nil), dest("", "", nil), true},
+		{"update added", dest("shadow", "", nil), dest("", "", nil), false},
+		{"update changed", dest("live", "", nil), dest("shadow", "", nil), false},
+		{"update removed", dest("", "", nil), dest("shadow", "", nil), false},
+	} {
+		var old runtime.Object
+		if tc.old != nil {
+			old = tc.old
+		}
+		resp := newValidator(t).Handle(context.Background(), request(t, "WebhookDestination", tc.obj, old))
+		if resp.Allowed != tc.allowed {
+			t.Errorf("%s: allowed = %v, want %v (%v)", tc.name, resp.Allowed, tc.allowed, resp.Result)
+		}
+	}
+}
+
+func TestRouteSampleRate(t *testing.T) {
+	for _, tc := range []struct {
+		rate    string
+		allowed bool
+	}{
+		{"", true}, {"1", true}, {"0.25", true}, {"0.0001", true}, {"1.0000", true},
+		{"0", false}, {"0.0000", false}, {"1.5", false}, {"0.00005", false}, {".5", false}, {"0.5e0", false}, {"abc", false},
+	} {
+		route := &hookbasev1alpha1.WebhookRoute{Spec: hookbasev1alpha1.WebhookRouteSpec{
+			Name: "r", SourceRef: "s", DestinationRef: "d", SampleRate: tc.rate,
+		}}
+		resp := newValidator(t).Handle(context.Background(), request(t, "WebhookRoute", route, nil))
+		if resp.Allowed != tc.allowed {
+			t.Errorf("sampleRate %q: allowed = %v, want %v (%v)", tc.rate, resp.Allowed, tc.allowed, resp.Result)
+		}
+	}
+}
+
+func TestSourceVerificationHeaderPairing(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, header string
+		allowed              bool
+	}{
+		{"neither", "", "", true},
+		{"header with name", "header", "X-Webhook-Token", true},
+		{"bearer", "bearer", "", true},
+		{"basic", "basic", "", true},
+		{"signature", "signature", "", true},
+		{"header without name", "header", "", false},
+		{"bearer with name", "bearer", "X-Webhook-Token", false},
+		{"name without method", "", "X-Webhook-Token", false},
+	} {
+		source := &hookbasev1alpha1.WebhookSource{Spec: hookbasev1alpha1.WebhookSourceSpec{
+			Name: "s", VerificationMethod: tc.method, VerificationHeader: tc.header,
+		}}
+		resp := newValidator(t).Handle(context.Background(), request(t, "WebhookSource", source, nil))
+		if resp.Allowed != tc.allowed {
+			t.Errorf("%s: allowed = %v, want %v (%v)", tc.name, resp.Allowed, tc.allowed, resp.Result)
+		}
+	}
+}

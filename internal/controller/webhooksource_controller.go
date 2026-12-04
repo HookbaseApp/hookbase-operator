@@ -124,11 +124,7 @@ func (r *WebhookSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		created, err := sdkClient.Sources.Create(ctx, createParams)
 		if err != nil {
 			log.Error(err, "failed to create source in Hookbase API")
-			hookbasev1alpha1.SetCondition(&source.Status.Conditions, hookbasev1alpha1.ConditionReady,
-				metav1.ConditionFalse, "CreateFailed", err.Error(), source.Generation)
-			_ = r.Status().Update(ctx, &source)
-			metrics.ReconcileTotal.WithLabelValues("WebhookSource", "error").Inc()
-			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+			return r.apiFailure(ctx, &source, "CreateFailed", "create", err)
 		}
 		apiSource = created
 
@@ -168,22 +164,23 @@ func (r *WebhookSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 				return ctrl.Result{Requeue: true}, nil
 			}
 			log.Error(err, "failed to read source from Hookbase API before updating it", "sourceId", source.Status.SourceID)
-			hookbasev1alpha1.SetCondition(&source.Status.Conditions, hookbasev1alpha1.ConditionReady,
-				metav1.ConditionFalse, "UpdateFailed", err.Error(), source.Generation)
-			_ = r.Status().Update(ctx, &source)
-			metrics.ReconcileTotal.WithLabelValues("WebhookSource", "error").Inc()
-			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+			return r.apiFailure(ctx, &source, "UpdateFailed", "read", err)
 		}
 		apiSource = got
 		connected := got.Connection != nil
 
 		updateParams := buildUpdateSourceParams(&source)
+		setVerificationHeaderUpdate(updateParams, &source.Spec, got)
 
-		// Referenced secrets are re-sent only when the Secret changed since the last sync, or when
-		// the provider changed (the API needs the new provider's secret in the same update). A
-		// connected source's provider can't change, and its signing secret is never sent.
+		// Referenced secrets are re-sent only when the Secret changed since the last sync, when
+		// the provider changed (the API needs the new provider's secret in the same update), or,
+		// for the signing secret, when the verification method changed (the API needs the new
+		// method's credential, or the provider's secret when going back to signature, in the same
+		// update). A connected source's provider and method can't change, and its signing secret
+		// is never sent.
 		providerChanged := !connected && string(got.Provider) != source.Spec.Provider
-		if source.Spec.SigningSecretRef != nil && !connected && (providerChanged || signingSecretVersion != source.Status.SigningSecretRefVersion) {
+		methodChanged := !connected && verificationMethodChanged(&source.Spec, got)
+		if source.Spec.SigningSecretRef != nil && !connected && (providerChanged || methodChanged || signingSecretVersion != source.Status.SigningSecretRefVersion) {
 			updateParams.SigningSecret = &signingSecret
 		}
 		if source.Spec.VerifyTokenRef != nil && (providerChanged || verifyTokenVersion != source.Status.VerifyTokenRefVersion) {
@@ -203,11 +200,7 @@ func (r *WebhookSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 				return ctrl.Result{Requeue: true}, nil
 			}
 			log.Error(err, "failed to update source in Hookbase API")
-			hookbasev1alpha1.SetCondition(&source.Status.Conditions, hookbasev1alpha1.ConditionReady,
-				metav1.ConditionFalse, "UpdateFailed", err.Error(), source.Generation)
-			_ = r.Status().Update(ctx, &source)
-			metrics.ReconcileTotal.WithLabelValues("WebhookSource", "error").Inc()
-			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+			return r.apiFailure(ctx, &source, "UpdateFailed", "update", err)
 		}
 		if connected {
 			// The referenced signing secret wasn't sent. Forget the version last sent, so that
@@ -340,6 +333,13 @@ func buildCreateSourceParams(source *hookbasev1alpha1.WebhookSource) *hookbasesd
 	if spec.CatalogProvider != "" {
 		params.CatalogProvider = &spec.CatalogProvider
 	}
+	if spec.VerificationMethod != "" {
+		method := hookbasesdk.SourceVerificationMethod(spec.VerificationMethod)
+		params.VerificationMethod = &method
+	}
+	if spec.VerificationHeader != "" {
+		params.VerificationHeader = &spec.VerificationHeader
+	}
 	if spec.DedupStrategy != "" {
 		ds := hookbasesdk.DedupStrategy(spec.DedupStrategy)
 		params.DedupStrategy = &ds
@@ -351,9 +351,9 @@ func buildCreateSourceParams(source *hookbasev1alpha1.WebhookSource) *hookbasesd
 	return params
 }
 
-// buildUpdateSourceParams maps the spec onto the API's update body, provider included. Secrets
-// from references are added by the caller. catalogProvider is not part of it: the API sets it on
-// create only.
+// buildUpdateSourceParams maps the spec onto the API's update body, provider and verification
+// method included. Secrets from references and the verification header (setVerificationHeaderUpdate)
+// are added by the caller. catalogProvider is not part of it: the API sets it on create only.
 //
 // A list that is empty in the spec is cleared on the server with an explicit null: the SDK omits
 // empty lists, which leaves the server's list alone, so removing ipAllowlist, ipDenylist or
@@ -377,6 +377,11 @@ func buildUpdateSourceParams(source *hookbasev1alpha1.WebhookSource) *hookbasesd
 	if spec.Description != "" {
 		params.Description = &spec.Description
 	}
+	// Sent only when set: unset leaves the source's method as it is.
+	if spec.VerificationMethod != "" {
+		method := hookbasesdk.SourceVerificationMethod(spec.VerificationMethod)
+		params.VerificationMethod = &method
+	}
 	if spec.DedupStrategy != "" {
 		ds := hookbasesdk.DedupStrategy(spec.DedupStrategy)
 		params.DedupStrategy = &ds
@@ -397,14 +402,52 @@ func buildUpdateSourceParams(source *hookbasev1alpha1.WebhookSource) *hookbasesd
 	return params
 }
 
+// verificationMethodOf is a source's verification method as the API names it: an API older than
+// header auth sends none, which means signature. An unknown method is kept as is.
+func verificationMethodOf(method hookbasesdk.SourceVerificationMethod) string {
+	if method == "" {
+		return string(hookbasesdk.VerificationMethodSignature)
+	}
+	return string(method)
+}
+
+// verificationMethodChanged reports that the spec sets a verification method other than the
+// source's.
+func verificationMethodChanged(spec *hookbasev1alpha1.WebhookSourceSpec, src *hookbasesdk.Source) bool {
+	return spec.VerificationMethod != "" && spec.VerificationMethod != verificationMethodOf(src.VerificationMethod)
+}
+
+// sameVerificationHeader compares a spec's verificationHeader with the one the API stored, which
+// it trims and lowercases.
+func sameVerificationHeader(spec string, stored *string) bool {
+	return stored != nil && strings.EqualFold(strings.TrimSpace(spec), *stored)
+}
+
+// setVerificationHeaderUpdate adds the verification header to an update. A header-auth spec sends
+// its header when it differs from the source's (case aside); the API needs it in the same update
+// when the method changes to header. A spec with another method clears a header the source still
+// has, with an explicit null. A spec without a method leaves both alone.
+func setVerificationHeaderUpdate(params *hookbasesdk.UpdateSourceParams, spec *hookbasev1alpha1.WebhookSourceSpec, src *hookbasesdk.Source) {
+	switch {
+	case spec.VerificationMethod == string(hookbasesdk.VerificationMethodHeader):
+		if spec.VerificationHeader != "" && !sameVerificationHeader(spec.VerificationHeader, src.VerificationHeader) {
+			params.VerificationHeader = &spec.VerificationHeader
+		}
+	case spec.VerificationMethod != "" && src.VerificationHeader != nil && *src.VerificationHeader != "":
+		params.Clear = append(params.Clear, hookbasesdk.SourceVerificationHeader)
+	}
+}
+
 // connectedDedupWindowHours is the duplicate window a connected source keeps; the API refuses a
 // shorter one while the source is connected.
 const connectedDedupWindowHours = 168
 
 // omitConnectedSettings removes from an update the settings a connected source holds fixed, which
 // the API would refuse with 409 SOURCE_CONNECTED: the signing secret, a provider other than the
-// source's, rejectInvalidSignatures, the duplicate window, a duplicate strategy other than auto,
-// and dedupEnabled=false and a duplicate header (the spec has neither; cleared for safety). The
+// source's, rejectInvalidSignatures, the duplicate window, a duplicate strategy other than auto, a
+// verification method other than the source's, any verification header (the API refuses one even
+// when it is unchanged), and dedupEnabled=false and a duplicate header (the spec has neither;
+// cleared for safety). The
 // rest of the update still goes out. It returns the spec fields whose values are not applied, for
 // the Connected condition; a dropped value the connection already enforces
 // (rejectInvalidSignatures: true, a 168-hour window) is not listed.
@@ -439,12 +482,23 @@ func omitConnectedSettings(params *hookbasesdk.UpdateSourceParams, spec *hookbas
 		params.DedupEnabled = nil
 	}
 	params.DedupCustomHeader = nil
+	if params.VerificationMethod != nil && verificationMethodOf(*params.VerificationMethod) != verificationMethodOf(src.VerificationMethod) {
+		ignored = append(ignored, fmt.Sprintf("verificationMethod=%s", *params.VerificationMethod))
+		params.VerificationMethod = nil
+	}
+	if params.VerificationHeader != nil {
+		// setVerificationHeaderUpdate sets it only when it differs from the source's.
+		ignored = append(ignored, fmt.Sprintf("verificationHeader=%s", *params.VerificationHeader))
+		params.VerificationHeader = nil
+	}
 	// A null is a change too: clearing the secret or the provider, or resetting the window to the
-	// API's default of 24 hours, is refused the same way.
+	// API's default of 24 hours, is refused the same way. The verification header's null goes
+	// with the method change dropped above, and alone it could leave a header source without one.
 	kept := params.Clear[:0:0]
 	for _, field := range params.Clear {
 		switch field {
-		case hookbasesdk.SourceSigningSecret, hookbasesdk.SourceProviderField, hookbasesdk.SourceDedupWindowHours:
+		case hookbasesdk.SourceSigningSecret, hookbasesdk.SourceProviderField, hookbasesdk.SourceDedupWindowHours,
+			hookbasesdk.SourceVerificationHeader:
 		default:
 			kept = append(kept, field)
 		}
@@ -484,6 +538,11 @@ func applySourceStatus(status *hookbasev1alpha1.WebhookSourceStatus, src *hookba
 	status.HasSigningSecret = src.HasSigningSecret.Bool()
 	status.VerifiesWithoutSecret = src.VerifiesWithoutSecret.Bool()
 	status.AwaitingSigningSecret = src.AwaitingSigningSecret.Bool()
+	status.VerificationMethod = verificationMethodOf(src.VerificationMethod)
+	status.VerificationHeader = ""
+	if src.VerificationHeader != nil {
+		status.VerificationHeader = *src.VerificationHeader
+	}
 	status.Connection = nil
 	if c := src.Connection; c != nil {
 		status.Connection = &hookbasev1alpha1.SourceConnectionSummary{
@@ -514,6 +573,18 @@ func (r *WebhookSourceReconciler) readSecretRef(ctx context.Context, namespace s
 		return "", "", fmt.Errorf("Secret %s/%s has no value under key %q", namespace, ref.Name, key)
 	}
 	return string(value), secret.ResourceVersion, nil
+}
+
+// apiFailure reports a failed API call on the Ready condition and requeues (see the package-level
+// apiFailure): a refusal, such as a verification method change without the new credential, isn't
+// sent again before the requeue.
+func (r *WebhookSourceReconciler) apiFailure(ctx context.Context, source *hookbasev1alpha1.WebhookSource, reason, action string, err error) (ctrl.Result, error) {
+	detail, wait := apiFailure(err)
+	hookbasev1alpha1.SetCondition(&source.Status.Conditions, hookbasev1alpha1.ConditionReady,
+		metav1.ConditionFalse, reason, fmt.Sprintf("Failed to %s the source: %s", action, detail), source.Generation)
+	_ = r.Status().Update(ctx, source)
+	metrics.ReconcileTotal.WithLabelValues("WebhookSource", "error").Inc()
+	return ctrl.Result{RequeueAfter: wait}, nil
 }
 
 func (r *WebhookSourceReconciler) failRef(ctx context.Context, source *hookbasev1alpha1.WebhookSource, reason string, err error) (ctrl.Result, error) {

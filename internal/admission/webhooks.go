@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"regexp"
+	"strconv"
 
 	hookbasev1alpha1 "github.com/hookbase/hookbase-operator/api/v1alpha1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -61,6 +63,14 @@ func (v *HookbaseValidator) validateWebhookSource(ctx context.Context, req admis
 		}
 	}
 
+	// The API's pairing of verificationMethod and verificationHeader (the CRD's CEL rule too).
+	if source.Spec.VerificationMethod == "header" && source.Spec.VerificationHeader == "" {
+		return admission.Denied("spec.verificationHeader is required for verificationMethod header")
+	}
+	if source.Spec.VerificationMethod != "header" && source.Spec.VerificationHeader != "" {
+		return admission.Denied("spec.verificationHeader is only allowed with verificationMethod header")
+	}
+
 	// Validate CIDR ranges
 	for _, cidr := range source.Spec.IPAllowlist {
 		if _, _, err := net.ParseCIDR(cidr); err != nil {
@@ -91,11 +101,25 @@ func (v *HookbaseValidator) validateWebhookDestination(ctx context.Context, req 
 		if oldDest.Spec.Slug != "" && dest.Spec.Slug != oldDest.Spec.Slug {
 			return admission.Denied("spec.slug is immutable after creation")
 		}
+		// The API sets a destination's purpose on create only (the CRD has a CEL rule too).
+		if dest.Spec.Purpose != oldDest.Spec.Purpose {
+			return admission.Denied("spec.purpose is immutable after creation")
+		}
 	}
 
 	destType := dest.Spec.Type
 	if destType == "" {
 		destType = "http"
+	}
+
+	// A shadow destination is an http destination without a static IP, as the API requires.
+	if dest.Spec.Purpose == "shadow" {
+		if destType != "http" {
+			return admission.Denied("a shadow destination (spec.purpose shadow) must be type http")
+		}
+		if dest.Spec.UseStaticIP != nil && *dest.Spec.UseStaticIP {
+			return admission.Denied("a shadow destination (spec.purpose shadow) takes no spec.useStaticIp")
+		}
 	}
 
 	switch destType {
@@ -167,7 +191,28 @@ func (v *HookbaseValidator) validateWebhookRoute(ctx context.Context, req admiss
 		return admission.Denied("spec.filterRef and spec.filterConditions are mutually exclusive")
 	}
 
+	if msg := validateSampleRate(route.Spec.SampleRate); msg != "" {
+		return admission.Denied(msg)
+	}
+
 	return admission.Allowed("")
+}
+
+// sampleRatePattern is the CRD's pattern for spec.sampleRate: at most four decimal places, the
+// step the API keeps rates in.
+var sampleRatePattern = regexp.MustCompile(`^[01](\.[0-9]{1,4})?$`)
+
+// validateSampleRate mirrors the CRD's checks on a route's spec.sampleRate. It returns the reason,
+// or "" when it is unset or valid.
+func validateSampleRate(rate string) string {
+	if rate == "" {
+		return ""
+	}
+	v, err := strconv.ParseFloat(rate, 64)
+	if !sampleRatePattern.MatchString(rate) || err != nil || v < 0.0001 || v > 1 {
+		return fmt.Sprintf("spec.sampleRate %q must be a decimal from 0.0001 to 1 with at most four decimal places", rate)
+	}
+	return ""
 }
 
 // +kubebuilder:webhook:path=/mutate-hookbase-io-v1alpha1,mutating=true,failurePolicy=fail,sideEffects=None,groups=hookbase.io,resources=webhooksources;webhookdestinations;webhookroutes;hookbasecronjobs,verbs=create,versions=v1alpha1,name=mhookbase.kb.io,admissionReviewVersions=v1

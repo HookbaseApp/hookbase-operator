@@ -56,9 +56,9 @@ client := hookbase.New("your_api_key",
 
 | Resource | Description |
 |----------|-------------|
-| `client.Sources` | Webhook sources (GitHub, Stripe, etc.), and connected sources: `Connect` a source to Stripe, GitHub or Paddle with a provider API key, and recover missed events |
-| `client.Destinations` | Delivery destinations |
-| `client.Routes` | Routing rules connecting sources to destinations |
+| `client.Sources` | Webhook sources (GitHub, Stripe, etc.), checked by the provider's signature or by a bearer, basic or custom-header credential; and connected sources: `Connect` a source to Stripe, GitHub or Paddle with a provider API key, and recover missed events |
+| `client.Destinations` | Delivery destinations, live or shadow |
+| `client.Routes` | Routing rules connecting sources to destinations; `ListShadowDeliveries` reads a shadow route's copy log |
 | `client.Events` | Received webhook events |
 | `client.Deliveries` | Delivery attempts and replays |
 | `client.Transforms` | Payload transformations (JSONata, JavaScript, TypeScript, Liquid, XSLT, JMESPath, JSONLogic, jq). `Engines` lists the languages this deployment supports |
@@ -115,6 +115,36 @@ err := client.Sources.Update(ctx, "src_123", &hookbase.UpdateSourceParams{
     Clear: []hookbase.SourceField{hookbase.SourceSigningSecret},
 })
 ```
+
+### Header Auth
+
+A sender that can't sign its webhooks can send a static credential in a header instead. Set
+`VerificationMethod` to `VerificationMethodBearer` (`Authorization: Bearer <token>`),
+`VerificationMethodBasic` (`Authorization: Basic ...`) or `VerificationMethodHeader` (a header you
+name, given in `VerificationHeader`). The credential is the source's signing secret: omit
+`SigningSecret` and `Create` returns a generated one once, or supply your own (16 to 1024 visible
+ASCII characters, and for basic, `user:password` or its base64). `RejectInvalidSignatures` defaults
+to true for these methods.
+
+```go
+src, err := client.Sources.Create(ctx, &hookbase.CreateSourceParams{
+    Name:               "Zapier",
+    Slug:               "zapier",
+    VerificationMethod: hookbase.Ptr(hookbase.VerificationMethodHeader),
+    VerificationHeader: hookbase.Ptr("X-Webhook-Token"),
+})
+// src.VerificationHeader is stored lowercase: "x-webhook-token".
+
+// Bearer and header share a plain token, so switching between them keeps it.
+err = client.Sources.Update(ctx, src.ID, &hookbase.UpdateSourceParams{
+    VerificationMethod: hookbase.Ptr(hookbase.VerificationMethodBearer),
+})
+```
+
+Switching to bearer, basic or header needs the new credential as `SigningSecret` in the same
+update (except between bearer and header), and switching back to signature needs the provider's
+signing secret for most providers. `Source.VerificationMethod` is empty from an API older than
+header auth, which means signature.
 
 ### Connected Sources
 
@@ -264,6 +294,50 @@ if dry.EventType == nil {
     fmt.Println(*dry.EventType, dry.EventTypeExists, dry.MatchingEndpoints)
 }
 ```
+
+### Shadow Traffic
+
+A shadow destination receives copies of live traffic, to try a new receiver without affecting
+deliveries. A route to one is a shadow route: it copies a sample of the events that pass its filter
+and schema, with sensitive values replaced by fakes, and creates no deliveries, retries or alerts.
+Shadow traffic needs a Pro or Business plan (a `*ForbiddenError` with `Code` `FEATURE_DISABLED`).
+A destination's purpose is set at creation and can't change (409 `PURPOSE_IMMUTABLE`), and a
+shadow destination must be HTTP.
+
+```go
+dst, err := client.Destinations.Create(ctx, &hookbase.CreateDestinationParams{
+    Name:    "New receiver (shadow)",
+    URL:     "https://staging.example.com/webhooks",
+    Purpose: hookbase.Ptr(hookbase.DestinationPurposeShadow),
+})
+route, err := client.Routes.Create(ctx, &hookbase.CreateRouteParams{
+    Name:          "Shadow 10%",
+    SourceID:      "src_123",
+    DestinationID: dst.ID,
+    SampleRate:    hookbase.Ptr(0.1), // 0.0001 to 1; nil copies every matching event
+})
+// route.Mode == hookbase.DestinationPurposeShadow; *route.SampleRate == 0.1.
+// A live route has Mode DestinationPurposeLive and a nil SampleRate.
+
+params := &hookbase.ListShadowDeliveriesParams{Limit: hookbase.Ptr(50)}
+for {
+    page, err := client.Routes.ListShadowDeliveries(ctx, route.ID, params)
+    if err != nil {
+        return err
+    }
+    for _, d := range page.Data {
+        fmt.Println(d.ID, d.Status, d.StatusCode, d.Reason)
+    }
+    if !page.HasMore {
+        break
+    }
+    params.Cursor = page.NextCursor
+}
+```
+
+`Status` is `ShadowDeliverySending`, `ShadowDeliveryDelivered`, `ShadowDeliveryFailed`,
+`ShadowDeliverySkipped` or `ShadowDeliveryUnknown`; `Reason` says why a copy failed or was skipped.
+`Error` and `ResponseExcerpt` are written by the receiver, so treat them as untrusted text.
 
 ### Holds While a Circuit Is Open
 
@@ -452,6 +526,22 @@ if err != nil {
   4s, ... capped at 10s, plus up to 1s of random jitter.
 - Waits between attempts (backoff and `Retry-After`) stop as soon as `ctx` is done, returning a
   `*TimeoutError`.
+
+## What's New in 1.16.0
+
+Shadow traffic and header auth. No signature or existing field changed.
+
+- `DestinationPurpose` (`DestinationPurposeLive`, `DestinationPurposeShadow`), as `Purpose` on
+  `Destination`, `CreateDestinationParams` and `UpdateDestinationParams` (on update, only to
+  assert the stored value).
+- `Route.Mode` (a `DestinationPurpose`) and `Route.SampleRate` (`*float64`, nil on a live route);
+  `SampleRate` on `CreateRouteParams` and `UpdateRouteParams`, sent only when set.
+- `Routes.ListShadowDeliveries`, returning a `*CursorResponse[ShadowDelivery]`, with
+  `ListShadowDeliveriesParams` and `ShadowDeliveryStatus`.
+- `SourceVerificationMethod` (`VerificationMethodSignature`, `VerificationMethodBearer`,
+  `VerificationMethodBasic`, `VerificationMethodHeader`), as `VerificationMethod` on `Source`,
+  `CreateSourceParams` and `UpdateSourceParams`, and `VerificationHeader` on the same three.
+  `SourceVerificationHeader` clears the header on update.
 
 ## What's New in 1.15.0
 

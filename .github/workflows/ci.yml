@@ -80,6 +80,12 @@ jobs:
         run: |
           kubectl apply -f config/samples/webhooksourceconnection_stripe.yaml
           kubectl apply --dry-run=server -f config/samples/webhooksourceconnection_github.yaml
+          kubectl apply -f config/samples/webhookdestination_shadow.yaml
+          kubectl apply -f config/samples/webhookroute_shadow.yaml
+          kubectl apply -f config/samples/webhooksource_header_auth.yaml
+          kubectl apply -f config/samples/webhookdestination_api.yaml
+          kubectl apply --dry-run=server -f config/samples/webhookroute_github_to_api.yaml
+          kubectl apply --dry-run=server -f config/samples/webhooksource_github.yaml
 
       - name: WebhookSourceConnection rules
         run: |
@@ -122,6 +128,51 @@ jobs:
             new "{\"sourceRef\":\"s\",\"provider\":\"stripe\",$key,\"events\":[\"*\",\"invoice.paid\"]}"
           new "{\"sourceRef\":\"s\",\"provider\":\"github\",$key,\"github\":{\"org\":\"o\"}}"
           new "{\"sourceRef\":\"s\",\"provider\":\"paddle\",$key,\"events\":[\"*\"]}"
+
+      - name: Shadow traffic and header auth rules
+        run: |
+          set -u
+          rejects() { # <message> <command...>: the command must fail with that validation message
+            local want="$1"; shift
+            if out=$("$@" 2>&1); then echo "accepted, expected: $want"; exit 1; fi
+            echo "$out" | grep -qF "$want" || { echo "wrong error, expected: $want"; echo "$out"; exit 1; }
+            echo "rejected: $want"
+          }
+          new() { # <kind> <spec JSON>: a dry-run create of that kind with that spec
+            echo "{\"apiVersion\":\"hookbase.io/v1alpha1\",\"kind\":\"$1\",\"metadata\":{\"name\":\"x\"},\"spec\":$2}" \
+              | kubectl create --dry-run=server -f -
+          }
+
+          # WebhookDestination: spec.purpose is fixed at creation.
+          d=webhookdestination/preview-shadow
+          rejects "spec.purpose cannot be added, changed or removed after creation" \
+            kubectl patch $d --type=merge -p '{"spec":{"purpose":"live"}}'
+          rejects "spec.purpose cannot be added, changed or removed after creation" \
+            kubectl patch $d --type=json -p '[{"op":"remove","path":"/spec/purpose"}]'
+          rejects "spec.purpose cannot be added, changed or removed after creation" \
+            kubectl patch webhookdestination/internal-api --type=merge -p '{"spec":{"purpose":"shadow"}}'
+          kubectl patch $d --type=merge -p '{"spec":{"url":"https://pr-43.preview.example.com/webhooks/stripe"}}'
+
+          # WebhookRoute: spec.sampleRate is a decimal string from 0.0001 to 1.
+          route='"name":"r","sourceRef":"s","destinationRef":"d"'
+          rejects "spec.sampleRate must be from 0.0001 to 1" new WebhookRoute "{$route,\"sampleRate\":\"0\"}"
+          rejects "spec.sampleRate must be from 0.0001 to 1" new WebhookRoute "{$route,\"sampleRate\":\"1.5\"}"
+          rejects "may not be longer than 6" new WebhookRoute "{$route,\"sampleRate\":\"0.00001\"}"
+          rejects "spec.sampleRate in body should match" new WebhookRoute "{$route,\"sampleRate\":\".25\"}"
+          rejects "spec.sampleRate in body should match" new WebhookRoute "{$route,\"sampleRate\":\"abc\"}"
+          new WebhookRoute "{$route,\"sampleRate\":\"0.0001\"}"
+          new WebhookRoute "{$route,\"sampleRate\":\"1\"}"
+          kubectl patch webhookroute/github-to-preview --type=json -p '[{"op":"remove","path":"/spec/sampleRate"}]'
+
+          # WebhookSource: verificationHeader goes with verificationMethod header, and only with it.
+          msg="spec.verificationHeader is required for verificationMethod header, and only allowed for it"
+          rejects "$msg" new WebhookSource '{"name":"s","verificationMethod":"header"}'
+          rejects "$msg" new WebhookSource '{"name":"s","verificationMethod":"bearer","verificationHeader":"X-Token"}'
+          rejects "$msg" new WebhookSource '{"name":"s","verificationHeader":"X-Token"}'
+          new WebhookSource '{"name":"s","verificationMethod":"basic"}'
+          s=webhooksource/internal-events
+          rejects "$msg" kubectl patch $s --type=merge -p '{"spec":{"verificationMethod":"bearer"}}'
+          kubectl patch $s --type=merge -p '{"spec":{"verificationMethod":"bearer","verificationHeader":null}}'
 
   build:
     name: Build & Push

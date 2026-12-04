@@ -264,10 +264,8 @@ metadata:
   name: github-to-api
 spec:
   name: GitHub to API
-  sourceRef:
-    name: github-webhooks
-  destinationRef:
-    name: my-api
+  sourceRef: github-webhooks
+  destinationRef: my-api
   priority: 1
   isActive: true
 ```

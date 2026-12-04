@@ -14,7 +14,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
 
-// +kubebuilder:webhook:path=/validate-hookbase-io-v1alpha1,mutating=false,failurePolicy=fail,sideEffects=None,groups=hookbase.io,resources=webhooksources;webhookdestinations;webhooktunnels;webhooktransforms;webhookfilters;webhookschemas,verbs=create;update,versions=v1alpha1,name=vhookbase.kb.io,admissionReviewVersions=v1
+// +kubebuilder:webhook:path=/validate-hookbase-io-v1alpha1,mutating=false,failurePolicy=fail,sideEffects=None,groups=hookbase.io,resources=webhooksources;webhookdestinations;webhookroutes;webhooktunnels;webhooktransforms;webhookfilters;webhookschemas,verbs=create;update,versions=v1alpha1,name=vhookbase.kb.io,admissionReviewVersions=v1
 
 // HookbaseValidator validates Hookbase CRDs.
 type HookbaseValidator struct {

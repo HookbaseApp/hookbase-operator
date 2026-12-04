@@ -157,7 +157,7 @@ jobs:
           route='"name":"r","sourceRef":"s","destinationRef":"d"'
           rejects "spec.sampleRate must be from 0.0001 to 1" new WebhookRoute "{$route,\"sampleRate\":\"0\"}"
           rejects "spec.sampleRate must be from 0.0001 to 1" new WebhookRoute "{$route,\"sampleRate\":\"1.5\"}"
-          rejects "may not be longer than 6" new WebhookRoute "{$route,\"sampleRate\":\"0.00001\"}"
+          rejects "spec.sampleRate: Too long" new WebhookRoute "{$route,\"sampleRate\":\"0.00001\"}"
           rejects "spec.sampleRate in body should match" new WebhookRoute "{$route,\"sampleRate\":\".25\"}"
           rejects "spec.sampleRate in body should match" new WebhookRoute "{$route,\"sampleRate\":\"abc\"}"
           new WebhookRoute "{$route,\"sampleRate\":\"0.0001\"}"

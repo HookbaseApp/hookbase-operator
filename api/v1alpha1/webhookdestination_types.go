@@ -190,13 +190,19 @@ type WebhookDestinationSpec struct {
 	// +optional
 	UseStaticIP *bool `json:"useStaticIp,omitempty"`
 
-	// BatchSize is the number of events to accumulate before flushing to
-	// a warehouse destination. Only applicable to warehouse types (s3, r2, gcs, azure_blob).
+	// BatchSize (1 to 1000) is stored and returned by Hookbase, but it does not change delivery: a
+	// storage destination (s3, r2, gcs, azure_blob) writes at most 24 events to a file, and a queue
+	// destination (sqs, eventbridge, servicebus, pubsub, oci_queue) sends one message per delivery.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=1000
 	// +optional
 	BatchSize *int `json:"batchSize,omitempty"`
 
-	// BatchWindowSeconds is the maximum number of seconds to wait before
-	// flushing a batch to a warehouse destination, even if BatchSize has not been reached.
+	// BatchWindowSeconds (0 to 300) is stored and returned by Hookbase, but it does not change
+	// delivery: a storage destination's batch waits at most 30 seconds, and a queue destination
+	// sends one message per delivery.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=300
 	// +optional
 	BatchWindowSeconds *int `json:"batchWindowSeconds,omitempty"`
 

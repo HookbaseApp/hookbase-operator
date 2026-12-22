@@ -1,6 +1,10 @@
 package test
 
 import (
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"reflect"
 	"regexp"
@@ -364,6 +368,72 @@ func TestCRDsMatchMarkers(t *testing.T) {
 			rule := strings.ReplaceAll(m[1], `\"`, `'`)
 			if !strings.Contains(string(crd), rule) {
 				t.Errorf("%s is missing the rule %q", tc.crd, rule)
+			}
+		}
+	}
+}
+
+// fieldDoc returns the doc comment of a struct field in api/v1alpha1, identified by its JSON name,
+// with its lines joined by spaces and its kubebuilder marker lines left out, and the markers.
+func fieldDoc(t *testing.T, file, typeName, jsonName string) (string, []string) {
+	t.Helper()
+	f, err := parser.ParseFile(token.NewFileSet(), "../api/v1alpha1/"+file, nil, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc *ast.CommentGroup
+	ast.Inspect(f, func(n ast.Node) bool {
+		ts, ok := n.(*ast.TypeSpec)
+		if !ok || ts.Name.Name != typeName {
+			return true
+		}
+		for _, field := range ts.Type.(*ast.StructType).Fields.List {
+			if field.Tag != nil && strings.Contains(field.Tag.Value, `json:"`+jsonName+`,`) {
+				doc = field.Doc
+			}
+		}
+		return false
+	})
+	if doc == nil {
+		t.Fatalf("%s.%s has no doc comment", typeName, jsonName)
+	}
+	var words, markers []string
+	for _, line := range strings.Split(strings.TrimSpace(doc.Text()), "\n") {
+		if strings.HasPrefix(line, "+") {
+			markers = append(markers, line)
+		} else {
+			words = append(words, line)
+		}
+	}
+	return strings.Join(words, " "), markers
+}
+
+// TestWebhookDestinationCRDBatchFields checks the bounds of batchSize and batchWindowSeconds, the
+// API's own (it refuses anything else with 400), and that each CRD description is its Go comment.
+func TestWebhookDestinationCRDBatchFields(t *testing.T) {
+	_, schema := versionSchema(t, "hookbase.io_webhookdestinations.yaml")
+	spec := schema.Properties["spec"]
+	for _, tc := range []struct {
+		field    string
+		min, max float64
+	}{
+		{"batchSize", 1, 1000},
+		{"batchWindowSeconds", 0, 300},
+	} {
+		p := spec.Properties[tc.field]
+		if p.Type != "integer" || p.Minimum == nil || *p.Minimum != tc.min || p.Maximum == nil || *p.Maximum != tc.max {
+			t.Errorf("spec.%s = %+v, want an integer from %v to %v", tc.field, p, tc.min, tc.max)
+		}
+		doc, markers := fieldDoc(t, "webhookdestination_types.go", "WebhookDestinationSpec", tc.field)
+		if p.Description != doc {
+			t.Errorf("spec.%s description is not the Go comment:\n crd: %q\n  go: %q", tc.field, p.Description, doc)
+		}
+		for _, m := range []string{
+			fmt.Sprintf("+kubebuilder:validation:Minimum=%v", tc.min),
+			fmt.Sprintf("+kubebuilder:validation:Maximum=%v", tc.max),
+		} {
+			if !strings.Contains(strings.Join(markers, "\n"), m) {
+				t.Errorf("%s: missing marker %s (has %v)", tc.field, m, markers)
 			}
 		}
 	}

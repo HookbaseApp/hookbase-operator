@@ -1,16 +1,21 @@
+# Filter conditions read only the payload (the request body), never the request headers: a
+# condition on headers.x-github-event reads a payload field named "headers", which GitHub payloads
+# don't have, so it never matches. Tell GitHub events apart by the payload fields each one carries.
+# A route's conditions are combined with a single filterLogic, so each event type gets its own route.
+#
+# push: only push payloads have "pusher".
 apiVersion: hookbase.io/v1alpha1
 kind: WebhookRoute
 metadata:
   name: github-to-api
 spec:
-  name: GitHub to Internal API
+  name: GitHub pushes to Internal API
   sourceRef: github-webhooks
   destinationRef: internal-api
   filterConditions:
-    - field: headers.x-github-event
-      operator: in
-      value: "push,pull_request,release"
-  filterLogic: OR
+    - field: pusher
+      operator: exists
+      value: ""                # exists and not_exists ignore value, but the CRD requires one
   isActive: true
   notifications:
     onFailure: true
@@ -20,3 +25,30 @@ spec:
     failureThreshold: 5
     cooldownSeconds: 60
     probeSuccessThreshold: 2
+---
+# pull_request: pull_request_review, pull_request_review_comment and pull_request_review_thread
+# payloads also have "pull_request"; they carry "review", "comment" or "thread", so rule those out.
+# The same pattern for issues: "issue" exists and "comment" doesn't (issue_comment has both).
+apiVersion: hookbase.io/v1alpha1
+kind: WebhookRoute
+metadata:
+  name: github-pull-requests-to-api
+spec:
+  name: GitHub pull requests to Internal API
+  sourceRef: github-webhooks
+  destinationRef: internal-api
+  filterConditions:
+    - field: pull_request
+      operator: exists
+      value: ""
+    - field: review
+      operator: not_exists
+      value: ""
+    - field: comment
+      operator: not_exists
+      value: ""
+    - field: thread
+      operator: not_exists
+      value: ""
+  filterLogic: AND
+  isActive: true

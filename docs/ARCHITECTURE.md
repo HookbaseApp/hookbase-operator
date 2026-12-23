@@ -334,7 +334,7 @@ operator/                          # 7,400 lines of Go
 
 ```bash
 # The chart is not published to a Helm repo; install it from a release tag
-git clone --branch v0.7.0 https://github.com/HookbaseApp/hookbase-operator.git
+git clone --branch v0.8.0 https://github.com/HookbaseApp/hookbase-operator.git
 cd hookbase-operator
 
 # Install with bootstrap API key

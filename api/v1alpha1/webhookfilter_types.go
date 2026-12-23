@@ -24,6 +24,18 @@ type WebhookFilterSpec struct {
 	// +optional
 	Logic string `json:"logic,omitempty"`
 
+	// IsActive turns the filter on or off; unset means on. While a filter is off, a WebhookRoute
+	// that uses it through filterRef, with no filterConditions of its own, stops applying it and
+	// forwards every event that passes the route's schemaRef (if it has one), which can mean more
+	// deliveries. A route's own filterConditions are not affected. Hookbase creates every filter
+	// on, so a filter created with false is created and then turned off with a second request.
+	// Hookbase checks the conditions whenever the filter is saved or turned back on, and refuses
+	// ones that fail (an unsafe regex, for example): nothing changes then, so a filter that is off
+	// stays off until spec.conditions are changed.
+	// +kubebuilder:default=true
+	// +optional
+	IsActive *bool `json:"isActive,omitempty"`
+
 	// APIKeyRef references a HookbaseAPIKey or Secret for authentication.
 	// +optional
 	APIKeyRef *SecretKeyRef `json:"apiKeyRef,omitempty"`

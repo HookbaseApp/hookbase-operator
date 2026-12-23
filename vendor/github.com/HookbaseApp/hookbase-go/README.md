@@ -103,6 +103,8 @@ case hookbase.SecretSourceProvider, hookbase.SecretSourcePublicKey:
     // paste the vendor's value into SigningSecret
 case hookbase.SecretSourceOperator:
     // omit it; Create returns the generated secret once
+case hookbase.SecretSourceEither:
+    // omit it (Create returns the generated secret once) or paste the vendor's
 case hookbase.SecretSourceBuiltIn:
     // send none; Source.VerifiesWithoutSecret is true
 }
@@ -526,6 +528,14 @@ if err != nil {
   4s, ... capped at 10s, plus up to 1s of random jitter.
 - Waits between attempts (backoff and `Retry-After`) stop as soon as `ctx` is done, returning a
   `*TimeoutError`.
+
+## What's New in 1.17.0
+
+Filter on/off switch. No signature or existing field changed.
+
+- `Filter.IsActive` and `UpdateFilterParams.IsActive` (`*bool`, sent only when set). While a
+  filter is off, routes that use it by filter id forward every event that passes their schema;
+  routes with inline conditions are unaffected. A filter is always created on.
 
 ## What's New in 1.16.0
 

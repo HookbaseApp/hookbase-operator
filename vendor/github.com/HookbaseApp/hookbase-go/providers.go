@@ -16,6 +16,10 @@ const (
 	// SecretSourceOperator: the vendor never issues one. Omit SigningSecret and Hookbase
 	// generates it; paste the value Create returns into the vendor.
 	SecretSourceOperator SecretSource = "operator"
+	// SecretSourceEither: the vendor issues a secret and also accepts one typed in. Omit
+	// SigningSecret and Hookbase generates one (returned once by Create) to paste into the vendor,
+	// or paste the vendor's. RotateSecret is allowed, as for SecretSourceOperator.
+	SecretSourceEither SecretSource = "either"
 	// SecretSourcePublicKey: paste the vendor's public verification key.
 	SecretSourcePublicKey SecretSource = "public_key"
 	// SecretSourceBuiltIn: Hookbase already holds the vendor's key. Send no secret (one is a 400).

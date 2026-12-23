@@ -809,6 +809,11 @@ func (in *WebhookFilterSpec) DeepCopyInto(out *WebhookFilterSpec) {
 		*out = make([]FilterCondition, len(*in))
 		copy(*out, *in)
 	}
+	if in.IsActive != nil {
+		in, out := &in.IsActive, &out.IsActive
+		*out = new(bool)
+		**out = **in
+	}
 	if in.APIKeyRef != nil {
 		in, out := &in.APIKeyRef, &out.APIKeyRef
 		*out = new(SecretKeyRef)

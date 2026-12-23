@@ -93,6 +93,10 @@ spec:
                 description: {type: string}
                 conditions: {type: array, items: {type: object, required: [field, operator, value], properties: {field: {type: string}, operator: {type: string}, value: {type: string}}}}
                 logic: {type: string, default: AND, enum: [AND, OR]}
+                isActive:
+                  type: boolean
+                  default: true
+                  description: "IsActive turns the filter on or off; unset means on. While a filter is off, a WebhookRoute that uses it through filterRef, with no filterConditions of its own, stops applying it and forwards every event that passes the route's schemaRef (if it has one), which can mean more deliveries. A route's own filterConditions are not affected. Hookbase creates every filter on, so a filter created with false is created and then turned off with a second request. Hookbase checks the conditions whenever the filter is saved or turned back on, and refuses ones that fail (an unsafe regex, for example): nothing changes then, so a filter that is off stays off until spec.conditions are changed."
                 apiKeyRef: {type: object, properties: {name: {type: string}, key: {type: string}}}
             status:
               type: object

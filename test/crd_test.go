@@ -438,3 +438,64 @@ func TestWebhookDestinationCRDBatchFields(t *testing.T) {
 		}
 	}
 }
+
+// loadCRDNamed reads one CRD from a chart template that holds several, dropping its Helm template
+// lines.
+func loadCRDNamed(t *testing.T, file, name string) *apiextensionsv1.CustomResourceDefinition {
+	t.Helper()
+	raw, err := os.ReadFile("../chart/templates/crds/" + file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, doc := range regexp.MustCompile(`(?m)^---\s*$`).Split(string(raw), -1) {
+		var kept []string
+		for _, line := range strings.Split(doc, "\n") {
+			if !strings.Contains(line, "{{") {
+				kept = append(kept, line)
+			}
+		}
+		var crd apiextensionsv1.CustomResourceDefinition
+		if err := yaml.UnmarshalStrict([]byte(strings.Join(kept, "\n")), &crd); err != nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+		if crd.Name == name {
+			return &crd
+		}
+	}
+	t.Fatalf("%s has no CRD %s", file, name)
+	return nil
+}
+
+// TestWebhookFilterCRDIsActive checks spec.isActive in the hand-maintained WebhookFilter CRD
+// against its Go field: an optional boolean defaulting to true, described by the Go comment.
+func TestWebhookFilterCRDIsActive(t *testing.T) {
+	crd := loadCRDNamed(t, "hookbase.io_remaining.yaml", "webhookfilters.hookbase.io")
+	if len(crd.Spec.Versions) != 1 || crd.Spec.Versions[0].Schema == nil {
+		t.Fatal("expected one version with a schema")
+	}
+	spec := crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"]
+	p := spec.Properties["isActive"]
+	if p.Type != "boolean" || p.Default == nil || string(p.Default.Raw) != "true" {
+		t.Errorf("spec.isActive = %+v, want a boolean defaulting to true", p)
+	}
+	for _, r := range spec.Required {
+		if r == "isActive" {
+			t.Error("spec.isActive must be optional")
+		}
+	}
+	doc, markers := fieldDoc(t, "webhookfilter_types.go", "WebhookFilterSpec", "isActive")
+	if p.Description != doc {
+		t.Errorf("spec.isActive description is not the Go comment:\n crd: %q\n  go: %q", p.Description, doc)
+	}
+	if !reflect.DeepEqual(markers, []string{"+kubebuilder:default=true", "+optional"}) {
+		t.Errorf("markers = %v", markers)
+	}
+
+	on := true
+	orig := &hookbasev1alpha1.WebhookFilter{Spec: hookbasev1alpha1.WebhookFilterSpec{IsActive: &on}}
+	cp := orig.DeepCopy()
+	*cp.Spec.IsActive = false
+	if !*orig.Spec.IsActive {
+		t.Error("WebhookFilter spec.isActive is shared with its copy")
+	}
+}

@@ -29,9 +29,12 @@ import (
 // (client.Providers.Get) and its SignatureVerification.SecretSource:
 //
 //   - provider: the vendor issues the secret and it must be pasted. Several (standard-webhooks, svix,
-//     clerk, resend, airtable, gitlab-signing-token, supabase-auth-hooks, jira, and the discord
-//     and sendgrid public keys) are required on create and format-checked, both as a 400.
+//     clerk, resend, airtable, gitlab-signing-token, supabase-auth-hooks, and the discord and
+//     sendgrid public keys) are required on create and format-checked, both as a 400.
 //   - operator: Hookbase generates one when SigningSecret is omitted and returns it once on Create.
+//   - either: the vendor issues a secret and also accepts one typed in (tally, sumsub, launchdarkly,
+//     bitbucket, jira, heroku, calendly). Omit SigningSecret and Hookbase generates one, returned
+//     once on Create, to paste into the vendor; or paste the vendor's. RotateSecret is allowed.
 //   - public_key: paste the vendor's public key.
 //   - built_in: wise, wise-sandbox and aws-sns verify against a key Hookbase already has. Sending
 //     any SigningSecret is a 400, Create returns no secret, and VerifiesWithoutSecret is true.
@@ -275,7 +278,8 @@ type CreateSourceParams struct {
 	// SigningSecret supplies the secret the provider signs with. What it must be depends on the
 	// provider (see SourceProvider): vendor-issued secrets are required for some providers and
 	// format-checked, built-in key providers refuse one with a 400, and for operator-chosen
-	// secrets omitting it makes the API generate one, returned once on the created source. With a
+	// secrets (SecretSourceOperator or SecretSourceEither) omitting it makes the API generate one,
+	// returned once on the created source. With a
 	// VerificationMethod other than signature it is the static credential instead.
 	SigningSecret *string `json:"signingSecret,omitempty"`
 	// VerifyToken is the Meta verify token (whatsapp only; any other provider is a 400). Omit it,
@@ -547,7 +551,8 @@ func (r *SourcesResource) Delete(ctx context.Context, id string, opts ...Request
 
 // RotateSecret replaces the signing secret with a freshly generated one and returns it.
 //
-// It only applies where Hookbase chooses the secret. The API answers with a 400 (a
+// It only applies where Hookbase can choose the secret, which includes providers whose catalog
+// SecretSource is operator or either. The API answers with a 400 (a
 // *ValidationError) for providers whose key is built in (wise, aws-sns), that verify with a
 // public key (paste the vendor's new key with Update instead), that issue their own secret
 // (standard-webhooks and friends: regenerate it at the vendor, then Update), and whose secret

@@ -23,6 +23,10 @@ type Filter struct {
 	Logic          string                        `json:"logic"`
 	CreatedAt      string                        `json:"createdAt"`
 	UpdatedAt      string                        `json:"updatedAt"`
+	// IsActive reports whether the filter is on. While it is off, routes that use it by filter ID
+	// stop applying it and forward every event that passes their schema; inline route conditions
+	// are unaffected.
+	IsActive FlexBool `json:"isActive"`
 }
 
 // CreateFilterParams are the parameters for creating a filter.
@@ -40,6 +44,12 @@ type UpdateFilterParams struct {
 	Description *string           `json:"description,omitempty"`
 	Conditions  []FilterCondition `json:"conditions,omitempty"`
 	Logic       *string           `json:"logic,omitempty"`
+	// IsActive turns the filter off or back on (a filter is always created on); nil is not sent.
+	// While it is off, routes that use it by filter ID forward every event that passes their
+	// schema, which can mean more deliveries; inline route conditions are unaffected. true
+	// re-checks the saved conditions and is a 400 if a saved regex is unsafe: send new Conditions
+	// with it.
+	IsActive *bool `json:"isActive,omitempty"`
 }
 
 // ListFiltersParams are the parameters for listing filters.
